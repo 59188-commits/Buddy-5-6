@@ -13,6 +13,7 @@ async function init(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, pin TEXT, salt TEXT, fails INTEGER DEFAULT 0, target INTEGER UNIQUE, opened INTEGER DEFAULT 0, wish TEXT DEFAULT \'\')'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)')
   ]);
+  await db.prepare('CREATE TABLE IF NOT EXISTS prizes (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE, name TEXT, prize TEXT)').run();
   try { await db.prepare("ALTER TABLE people ADD COLUMN msg TEXT DEFAULT ''").run(); } catch {}
 }
 
@@ -23,18 +24,18 @@ function rand(n) {
   return a[0] % n;
 }
 
-// สับรายชื่อแล้วต่อเป็นวงเดียว: ไม่จับได้ตัวเอง ไม่ซ้ำ ไม่มีใครตกค้าง
+// สับรายชื่อแล้วจับทีละสองคนเป็นคู่บัดดี้กัน (ต้องเป็นจำนวนคู่)
 async function shuffle(db) {
   const { results } = await db.prepare('SELECT id FROM people').all();
   const ids = results.map(r => r.id);
-  if (ids.length < 3) return false;
+  if (ids.length < 2 || ids.length % 2) return false;
   for (let i = ids.length - 1; i > 0; i--) {
     const j = rand(i + 1);
     [ids[i], ids[j]] = [ids[j], ids[i]];
   }
   await db.batch([
     db.prepare('UPDATE people SET target = NULL, opened = 0, msg = \'\''),
-    ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[(i + 1) % ids.length], id))
+    ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[i ^ 1], id))
   ]);
   return true;
 }
@@ -48,7 +49,8 @@ async function api(req, env, path) {
       db.prepare('SELECT id, name, pin IS NOT NULL AS hasPin, opened, target IS NOT NULL AS ready FROM people ORDER BY id'),
       db.prepare('SELECT k, v FROM settings')
     ]);
-    return json({ people: p.results, settings: Object.fromEntries(s.results.map(r => [r.k, r.v])) });
+    const w = await db.prepare('SELECT name, prize FROM prizes ORDER BY id DESC').all();
+    return json({ winners: w.results, people: p.results, settings: Object.fromEntries(s.results.map(r => [r.k, r.v])) });
   }
   if (req.method !== 'POST') return fail('ไม่พบหน้า', 404);
   const body = await req.json().catch(() => ({}));
@@ -99,6 +101,7 @@ async function api(req, env, path) {
     if (names.length < 3 || names.length > 80) return fail('ใส่รายชื่อ 3 ถึง 80 คน (ชื่อห้ามซ้ำ)');
     await db.batch([
       db.prepare('DELETE FROM people'),
+      db.prepare('DELETE FROM prizes'),
       ...names.map((n, i) => db.prepare('INSERT INTO people (id, name) VALUES (?, ?)').bind(i + 1, n))
     ]);
     return json({ message: 'บันทึก ' + names.length + ' คนแล้ว' });
@@ -110,8 +113,21 @@ async function api(req, env, path) {
     ]);
     return json({ message: 'ลบแล้ว ถ้าเคยสุ่มไปต้องกดสุ่มใหม่' });
   }
+  if (path === '/api/admin/prize') {
+    const prize = String(body.prize || '').trim().slice(0, 60);
+    if (!prize) return fail('พิมพ์ชื่อรางวัลก่อน');
+    const { results } = await db.prepare('SELECT id, name FROM people WHERE id NOT IN (SELECT pid FROM prizes)').all();
+    if (!results.length) return fail('ทุกคนได้รางวัลแล้ว');
+    const w = results[rand(results.length)];
+    await db.prepare('INSERT INTO prizes (pid, name, prize) VALUES (?, ?, ?)').bind(w.id, w.name, prize).run();
+    return json({ winner: w.name, prize });
+  }
+  if (path === '/api/admin/clearprize') {
+    await db.prepare('DELETE FROM prizes').run();
+    return json({ message: 'ล้างผลรางวัลแล้ว' });
+  }
   if (path === '/api/admin/draw') {
-    return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('ต้องมีรายชื่ออย่างน้อย 3 คน');
+    return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('จำนวนคนต้องเป็นเลขคู่ (ตอนนี้จับคู่ไม่ได้)');
   }
   if (path === '/api/admin/resetpin') {
     await db.prepare('UPDATE people SET pin = NULL, salt = NULL, fails = 0 WHERE id = ?').bind(Number(body.id)).run();
@@ -191,6 +207,25 @@ button:hover{filter:brightness(1.12)}
 .tabs button{margin:0;background:#ffffff26;box-shadow:none}
 .tabs button.on{background:var(--gold);color:var(--ink)}
 #step{color:#fff;text-align:center;font-weight:600}
+#lucky{font:500 1.8rem Mitr,sans-serif;text-align:center;color:#fff;background:var(--red);border:4px solid var(--gold);border-radius:16px;padding:18px 10px;margin-top:12px}
+button{position:relative;overflow:hidden}
+.ripple{position:absolute;width:20px;height:20px;margin:-10px;border-radius:50%;background:#fff8;pointer-events:none;animation:ripple .6s ease-out forwards}
+@keyframes ripple{to{transform:scale(16);opacity:0}}
+#go,#bJoin,#bDraw,#bPrize{background:linear-gradient(110deg,var(--deep) 30%,#ff5d73 50%,var(--deep) 70%) 0 0/250% 100%;animation:shine 3s linear infinite}
+@keyframes shine{to{background-position:-250% 0}}
+button:disabled{filter:grayscale(.6);cursor:wait}
+select,input,textarea{transition:border-color .2s,box-shadow .2s}
+select:focus,input:focus,textarea:focus{border-color:var(--gold);box-shadow:0 0 0 5px #ffcb5244;outline:0}
+#student:not([hidden]),#admin:not([hidden]){animation:slide .4s ease}
+@keyframes slide{from{transform:translateX(24px);opacity:0}}
+li{animation:slide .4s ease both}
+li:nth-child(2){animation-delay:.05s}li:nth-child(3){animation-delay:.1s}li:nth-child(4){animation-delay:.15s}li:nth-child(n+5){animation-delay:.2s}
+.box::before,.box i{transition:transform .4s cubic-bezier(.3,1.8,.5,1),opacity .4s}
+#open.lift .box::before{transform:translate(-18px,-55px) rotate(-28deg)}
+#open.lift .box i{opacity:0;transform:translateY(-60px)}
+#toast{position:fixed;left:16px;right:16px;bottom:24px;max-width:440px;margin:auto;z-index:10;background:var(--card);color:var(--ink);border:3px solid var(--gold);border-radius:16px;padding:14px;text-align:center;font-weight:600;box-shadow:0 10px 30px #0006;transition:transform .35s cubic-bezier(.3,1.5,.5,1),opacity .3s,visibility .3s}
+#toast:not(.on){transform:translateY(40px);opacity:0;visibility:hidden}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.ripple{display:none}}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -217,8 +252,8 @@ button:hover{filter:brightness(1.12)}
 <div id="inside" hidden>
 <p id="hello"></p><div id="buddy"></div><p id="bwish"></p>
 <p id="inbox"></p>
-<textarea id="msg" maxlength="200" placeholder="ข้อความลับถึงบัดดี้ (เขาจะไม่เห็นชื่อคุณ)"></textarea>
-<button id="send">ส่งข้อความลับ</button>
+<textarea id="msg" maxlength="200" placeholder="ข้อความถึงบัดดี้"></textarea>
+<button id="send">ส่งข้อความ</button>
 <textarea id="wish" maxlength="200" placeholder="ของขวัญที่ฉันอยากได้ (บัดดี้ที่จับได้เราจะเห็น)"></textarea>
 <button id="save">บันทึกของที่อยากได้</button>
 </div>
@@ -226,6 +261,7 @@ button:hover{filter:brightness(1.12)}
 <button id="close">ปิด</button>
 </section>
 <section><h2 id="count">สถานะ</h2><ul id="list"></ul></section>
+<section id="wbox" hidden><h2>ผู้ได้รับรางวัล</h2><ul id="winners"></ul></section>
 </div>
 <div id="admin" hidden>
 <section><h2>ผู้ดูแล</h2>
@@ -237,9 +273,15 @@ button:hover{filter:brightness(1.12)}
 <label>วันและเวลาแลกของขวัญ<input id="date" type="datetime-local"></label>
 <button id="bSet">บันทึกงบและวัน</button>
 </section>
+<section><h2>สุ่มแจกรางวัล</h2>
+<input id="prize" maxlength="60" placeholder="ชื่อรางวัล">
+<button id="bPrize">สุ่มผู้โชคดี</button>
+<div id="lucky" hidden></div>
+<button id="bClear">ล้างผลรางวัล</button>
+</section>
 <section><h2>จัดการรายชื่อ</h2><ul id="alist"></ul></section>
 </div>
-</main><script>
+</main><div id="toast" role="status"></div><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
   var r=await fetch('/api/'+path,data?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}:undefined);
@@ -248,6 +290,14 @@ async function call(path,data){
   return j;
 }
 function el(tag,text){var e=document.createElement(tag);e.textContent=text;return e}
+var toastTimer;
+function alert(m){var t=$('toast');t.textContent=m;t.classList.add('on');clearTimeout(toastTimer);toastTimer=setTimeout(function(){t.classList.remove('on')},3500)}
+document.addEventListener('pointerdown',function(e){
+  var b=e.target.closest('button');if(!b||b.id==='open'||b.disabled)return;
+  var r=b.getBoundingClientRect(),d=el('span','');d.className='ripple';
+  d.style.left=(e.clientX-r.left)+'px';d.style.top=(e.clientY-r.top)+'px';
+  b.append(d);setTimeout(function(){d.remove()},600);
+});
 async function load(){
   var s=await call('state'),old=$('who').value,done=0;
   $('who').replaceChildren(new Option('เลือกชื่อของคุณ',''));
@@ -268,6 +318,8 @@ async function load(){
   $('login').hidden=!drawn||!$('gift').hidden;
   $('step').textContent=drawn?'ขั้นที่ 2: เลือกชื่อ ใส่ PIN แล้วเปิดดูบัดดี้':'ขั้นที่ 1: ลงชื่อ แล้วรอผู้ดูแลกดสุ่ม';
   $('count').textContent=drawn?'จับแล้ว '+done+' จาก '+s.people.length+' คน':'ลงชื่อแล้ว '+s.people.length+' คน';
+  $('wbox').hidden=!s.winners.length;
+  $('winners').replaceChildren.apply($('winners'),s.winners.map(function(w){var li=el('li','');li.append(el('span',w.name),el('span',w.prize));return li}));
   var c=s.settings;
   $('info').textContent=c.budget?'งบของขวัญ '+c.budget:'';
   if(!$('budget').value)$('budget').value=c.budget||'';
@@ -320,9 +372,9 @@ function me(extra){
     Object.assign(d,extra);
     var r=await call('me',d);
     $('login').hidden=true;$('gift').hidden=false;
-    if(!extra){taps=0;$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
+    if(!extra){taps=0;$('open').classList.remove('lift','shake');$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
     $('msg').value=r.msg;
-    $('inbox').textContent=r.inbox?'ข้อความลับถึงคุณ: '+r.inbox:'ยังไม่มีข้อความลับถึงคุณ';
+    $('inbox').textContent=r.inbox?'ข้อความจากบัดดี้: '+r.inbox:'ยังไม่มีข้อความจากบัดดี้';
     $('hello').textContent=r.name+' บัดดี้ของคุณคือ';
     clearTimeout(spin);real=r.buddy.name;$('buddy').textContent=real;
     $('bwish').textContent='อยากได้: '+(r.buddy.wish||'ยังไม่ได้บอก');
@@ -338,6 +390,20 @@ function tab(a){
 }
 $('tAdmin').onclick=function(){tab(true)};
 $('tStudent').onclick=function(){tab(false)};
+$('bPrize').onclick=function(){
+  var btn=this,box=$('lucky'),names=Array.from($('who').options).slice(1).map(function(o){return o.text});
+  btn.disabled=true;
+  run(async function(){
+    var r=await call('admin/prize',{key:$('key').value,prize:$('prize').value});
+    box.hidden=false;
+    for(var n=0;n<22;n++){
+      box.textContent=names[Math.floor(Math.random()*names.length)];beep(500+n*20,0,.06);
+      await new Promise(function(ok){setTimeout(ok,50+n*n*.6)});
+    }
+    box.textContent=r.winner+' ได้ '+r.prize;party();await load();
+  }).finally(function(){btn.disabled=false});
+};
+$('bClear').onclick=function(){if(confirm('ล้างรายชื่อผู้ได้รางวัลทั้งหมดไหม')){$('lucky').hidden=true;admin('clearprize')}};
 $('go').onclick=function(){me()};
 $('bJoin').onclick=function(){run(async function(){
   var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
@@ -350,7 +416,8 @@ $('open').onclick=function(){
   taps++;beep(220+taps*110,0,.2);
   var o=$('open');o.classList.remove('shake');void o.offsetWidth;o.classList.add('shake');
   if(taps<3){$('tap').textContent='อีก '+(3-taps)+' ครั้ง';return}
-  setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;roll(0)},450);
+  o.classList.add('lift');$('tap').textContent='เปิดแล้ว';
+  setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;roll(0)},800);
 };
 function roll(n){
   var b=$('buddy'),list=$('who').options;
