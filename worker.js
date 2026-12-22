@@ -126,6 +126,10 @@ async function api(req, env, path) {
     await db.prepare('DELETE FROM prizes').run();
     return json({ message: 'ล้างผลรางวัลแล้ว' });
   }
+  if (path === '/api/admin/pairs') {
+    const { results } = await db.prepare('SELECT a.name AS a, b.name AS b FROM people a JOIN people b ON a.target = b.id WHERE a.id < b.id').all();
+    return results.length ? json({ pairs: results }) : fail('ยังไม่ได้สุ่มคู่');
+  }
   if (path === '/api/admin/draw') {
     return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('จำนวนคนต้องเป็นเลขคู่ (ตอนนี้จับคู่ไม่ได้)');
   }
@@ -226,6 +230,28 @@ li:nth-child(2){animation-delay:.05s}li:nth-child(3){animation-delay:.1s}li:nth-
 #toast{position:fixed;left:16px;right:16px;bottom:24px;max-width:440px;margin:auto;z-index:10;background:var(--card);color:var(--ink);border:3px solid var(--gold);border-radius:16px;padding:14px;text-align:center;font-weight:600;box-shadow:0 10px 30px #0006;transition:transform .35s cubic-bezier(.3,1.5,.5,1),opacity .3s,visibility .3s}
 #toast:not(.on){transform:translateY(40px);opacity:0;visibility:hidden}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}.ripple{display:none}}
+#open .box{scale:1;transition:scale .35s cubic-bezier(.3,2,.5,1),filter .35s}
+#open[data-n="1"] .box{scale:1.15;filter:drop-shadow(0 0 8px #ffcb52)}
+#open[data-n="2"] .box{scale:1.3;filter:drop-shadow(0 0 18px #ffcb52)}
+#open[data-n="3"] .box{scale:1.4;filter:drop-shadow(0 0 30px #ffcb52)}
+#open[data-n]{min-height:190px}
+.flash{position:fixed;inset:0;z-index:9;pointer-events:none;background:radial-gradient(circle,#fff,#ffcb5299 40%,transparent 70%);animation:flash .6s ease-out forwards}
+@keyframes flash{from{opacity:0;transform:scale(.3)}30%{opacity:1}to{opacity:0;transform:scale(1.6)}}
+#buddy.win{animation:spin3d .9s cubic-bezier(.2,1.4,.4,1),halo 1.4s .9s ease-in-out infinite alternate}
+@keyframes spin3d{from{transform:perspective(600px) rotateY(540deg) scale(.3)}}
+.tabs{position:relative;isolation:isolate;background:#ffffff1f;border-radius:16px;padding:5px;gap:0}
+.tabs::before{content:"";position:absolute;z-index:-1;top:5px;bottom:5px;left:5px;width:calc(50% - 5px);background:var(--gold);border-radius:12px;transition:transform .4s cubic-bezier(.3,1.5,.5,1)}
+.tabs:has(#tAdmin.on)::before{transform:translateX(100%)}
+.tabs button,.tabs button.on{background:transparent;transition:color .25s,scale .15s}
+button:active{scale:.96}
+@media(prefers-reduced-motion:reduce){.flash{display:none}}
+#tv{position:fixed;inset:0;z-index:7;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;padding:80px 4vw 4vh;text-align:center;color:#fff;background:radial-gradient(circle at 50% 30%,#3552a8,#101f4a 70%)}
+#tv nav{position:absolute;top:10px;left:10px;right:10px;display:flex;gap:6px;justify-content:center}
+#tv nav button{width:auto;margin:0;font-size:14px;padding:8px 12px}
+#tv h2{font-size:clamp(1.6rem,5vw,4rem)}
+#tvBig{font:500 clamp(2.4rem,9vw,8rem)/1.35 Mitr,sans-serif;color:var(--gold);white-space:pre-line;text-shadow:0 6px 0 #a81d38}
+#tvSub{font-size:clamp(1.1rem,2.6vw,2.2rem);margin:0;white-space:pre-line}
+#tvPrize,#tvGo{max-width:420px}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -273,6 +299,7 @@ li:nth-child(2){animation-delay:.05s}li:nth-child(3){animation-delay:.1s}li:nth-
 <label>วันและเวลาแลกของขวัญ<input id="date" type="datetime-local"></label>
 <button id="bSet">บันทึกงบและวัน</button>
 </section>
+<section><button id="bTv">เปิดโหมดจอ TV</button></section>
 <section><h2>สุ่มแจกรางวัล</h2>
 <input id="prize" maxlength="60" placeholder="ชื่อรางวัล">
 <button id="bPrize">สุ่มผู้โชคดี</button>
@@ -281,7 +308,13 @@ li:nth-child(2){animation-delay:.05s}li:nth-child(3){animation-delay:.1s}li:nth-
 </section>
 <section><h2>จัดการรายชื่อ</h2><ul id="alist"></ul></section>
 </div>
-</main><div id="toast" role="status"></div><script>
+</main><div id="tv" hidden>
+<nav><button data-s="home">ต้อนรับ</button><button data-s="lucky">สุ่มรางวัล</button><button data-s="pair">เรียกคู่</button><button data-s="win">ผู้โชคดี</button><button id="tvExit">ออก</button></nav>
+<h2 id="tvTitle"></h2><div id="tvBig"></div><p id="tvSub"></p>
+<input id="tvPrize" maxlength="60" placeholder="ชื่อรางวัล" hidden>
+<button id="tvGo" hidden></button>
+</div>
+<div id="toast" role="status"></div><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
   var r=await fetch('/api/'+path,data?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}:undefined);
@@ -300,6 +333,7 @@ document.addEventListener('pointerdown',function(e){
 });
 async function load(){
   var s=await call('state'),old=$('who').value,done=0;
+  last=s;
   $('who').replaceChildren(new Option('เลือกชื่อของคุณ',''));
   $('list').replaceChildren();$('alist').replaceChildren();
   s.people.forEach(function(p){
@@ -372,7 +406,7 @@ function me(extra){
     Object.assign(d,extra);
     var r=await call('me',d);
     $('login').hidden=true;$('gift').hidden=false;
-    if(!extra){taps=0;$('open').classList.remove('lift','shake');$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
+    if(!extra){taps=0;$('open').classList.remove('lift','shake');$('open').removeAttribute('data-n');$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
     $('msg').value=r.msg;
     $('inbox').textContent=r.inbox?'ข้อความจากบัดดี้: '+r.inbox:'ยังไม่มีข้อความจากบัดดี้';
     $('hello').textContent=r.name+' บัดดี้ของคุณคือ';
@@ -404,6 +438,64 @@ $('bPrize').onclick=function(){
   }).finally(function(){btn.disabled=false});
 };
 $('bClear').onclick=function(){if(confirm('ล้างรายชื่อผู้ได้รางวัลทั้งหมดไหม')){$('lucky').hidden=true;admin('clearprize')}};
+var scene='home',pairs=null,pairNo=0,busy=false,last=null;
+function paint(){
+  if(busy||$('tv').hidden||!last)return;
+  var t=$('tvTitle'),b=$('tvBig'),p=$('tvSub');
+  $('tvPrize').hidden=scene!=='lucky';
+  $('tvGo').hidden=scene!=='lucky'&&scene!=='pair';
+  $('tvGo').textContent=scene==='lucky'?'สุ่มผู้โชคดี':'เรียกคู่ต่อไป';
+  if(scene==='home'){
+    t.textContent='จับบัดดี้ปีใหม่ ม.5/6';
+    b.textContent=last.people.length+' คน';
+    var left=Math.max(0,Math.floor((when-Date.now())/1000));
+    p.textContent='เข้าร่วมที่ '+location.host+(when?'\nแลกของขวัญในอีก '+Math.floor(left/86400)+' วัน '+Math.floor(left/3600%24)+' ชั่วโมง '+Math.floor(left/60%60)+' นาที '+(left%60)+' วินาที':'');
+  }else if(scene==='win'){
+    t.textContent='ผู้โชคดี';b.textContent='';
+    p.textContent=last.winners.map(function(w){return w.name+' ได้ '+w.prize}).join('\n')||'ยังไม่มีผู้ได้รางวัล';
+  }
+}
+function show(n){
+  if(busy)return;
+  scene=n;$('tvTitle').textContent=n==='lucky'?'สุ่มแจกรางวัล':'คู่บัดดี้';
+  $('tvBig').textContent='พร้อมไหม';$('tvSub').textContent='';paint();
+}
+function spinTo(text){
+  var names=last.people.map(function(x){return x.name});busy=true;
+  return new Promise(function(done){
+    (function step(n){
+      if(n>=24){$('tvBig').textContent=text;busy=false;party();return done()}
+      $('tvBig').textContent=names[Math.floor(Math.random()*names.length)];beep(500+n*20,0,.06);
+      setTimeout(step,50+n*n*.6,n+1);
+    })(0);
+  });
+}
+$('bTv').onclick=function(){
+  if(!$('key').value)return alert('ใส่รหัสผู้ดูแลก่อน');
+  pairs=null;$('tv').hidden=false;show('home');
+  var f=$('tv').requestFullscreen;if(f)f.call($('tv')).catch(function(){});
+};
+$('tvExit').onclick=function(){$('tv').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
+document.querySelectorAll('#tv [data-s]').forEach(function(x){x.onclick=function(){show(x.dataset.s);run(load)}});
+$('tvGo').onclick=function(){
+  var btn=this;btn.disabled=true;
+  run(async function(){
+    if(scene==='lucky'){
+      var r=await call('admin/prize',{key:$('key').value,prize:$('tvPrize').value});
+      $('tvSub').textContent='';await spinTo(r.winner);$('tvSub').textContent='ได้รับ '+r.prize;await load();
+    }else{
+      if(!pairs){
+        if(!confirm('จะเฉลยคู่บัดดี้บนจอ ทำในวันแลกของขวัญเท่านั้น ต่อไหม'))return;
+        pairs=(await call('admin/pairs',{key:$('key').value})).pairs.sort(function(){return Math.random()-.5});pairNo=0;
+      }
+      if(pairNo>=pairs.length){$('tvBig').textContent='ครบทุกคู่แล้ว';$('tvSub').textContent='';return}
+      var x=pairs[pairNo++];$('tvSub').textContent='';
+      await spinTo(x.a+'\n'+x.b);$('tvSub').textContent='คู่ที่ '+pairNo+' จาก '+pairs.length;
+    }
+  }).finally(function(){btn.disabled=false});
+};
+setInterval(paint,1000);
+setInterval(function(){if(!$('tv').hidden&&!busy)run(load)},5000);
 $('go').onclick=function(){me()};
 $('bJoin').onclick=function(){run(async function(){
   var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
@@ -413,10 +505,12 @@ $('save').onclick=function(){me({wish:$('wish').value})};
 $('send').onclick=function(){me({msg:$('msg').value})};
 $('open').onclick=function(){
   if(taps>2)return;
-  taps++;beep(220+taps*110,0,.2);
+  taps++;beep(220+taps*110,0,.2);this.dataset.n=taps;
+  if(navigator.vibrate)navigator.vibrate(30*taps);
   var o=$('open');o.classList.remove('shake');void o.offsetWidth;o.classList.add('shake');
   if(taps<3){$('tap').textContent='อีก '+(3-taps)+' ครั้ง';return}
   o.classList.add('lift');$('tap').textContent='เปิดแล้ว';
+  var f=document.createElement('div');f.className='flash';document.body.append(f);setTimeout(function(){f.remove()},700);
   setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;roll(0)},800);
 };
 function roll(n){
