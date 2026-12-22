@@ -187,22 +187,29 @@ button:hover{filter:brightness(1.12)}
 @keyframes win{from{transform:scale(.3) rotate(-10deg)}}
 @keyframes halo{to{box-shadow:0 0 28px 6px #ffcb52}}
 @media(prefers-reduced-motion:reduce){body::after,h1,section,details,main>.box,#open .box,#buddy.win{animation:none!important}}
+.tabs{display:flex;gap:8px;margin-bottom:16px}
+.tabs button{margin:0;background:#ffffff26;box-shadow:none}
+.tabs button.on{background:var(--gold);color:var(--ink)}
+#step{color:#fff;text-align:center;font-weight:600}
 </style></head><body><main>
+<div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
 <h1>จับบัดดี้ปีใหม่ ม.5/6</h1>
 <p id="info"></p>
 <div id="count2"></div>
+<div id="student">
+<p id="step"></p>
 <section id="join" hidden>
 <h2>ลงชื่อเข้าร่วม</h2>
 <input id="jname" maxlength="60" placeholder="ชื่อเล่นและเลขที่ เช่น มายด์ 12">
 <input id="jpin" type="password" inputmode="numeric" maxlength="4" placeholder="ตั้ง PIN 4 หลัก">
 <button id="bJoin">ลงชื่อ</button>
 </section>
-<section id="login">
+<section id="login" hidden>
 <h2>จับบัดดี้ของฉัน</h2>
 <select id="who"></select>
 <input id="pin" type="password" inputmode="numeric" maxlength="4" placeholder="PIN 4 หลัก">
-<small>ครั้งแรกให้ตั้ง PIN เอง จำไว้ใช้เปิดดูครั้งต่อไป</small>
+<small>ใช้ PIN ที่ตั้งตอนลงชื่อ ถ้ายังไม่เคยตั้ง ให้ตั้งตอนนี้</small>
 <button id="go">เปิดดูบัดดี้</button>
 </section>
 <section id="gift" hidden>
@@ -219,7 +226,9 @@ button:hover{filter:brightness(1.12)}
 <button id="close">ปิด</button>
 </section>
 <section><h2 id="count">สถานะ</h2><ul id="list"></ul></section>
-<details><summary>ผู้ดูแล</summary>
+</div>
+<div id="admin" hidden>
+<section><h2>ผู้ดูแล</h2>
 <input id="key" type="password" placeholder="รหัสผู้ดูแล">
 <textarea id="names" rows="8" placeholder="รายชื่อ 1 คนต่อ 1 บรรทัด (40 คน)"></textarea>
 <button id="bNames">บันทึกรายชื่อ (ล้างผลเดิม)</button>
@@ -227,7 +236,9 @@ button:hover{filter:brightness(1.12)}
 <input id="budget" placeholder="งบของขวัญ เช่น 100-200 บาท">
 <label>วันและเวลาแลกของขวัญ<input id="date" type="datetime-local"></label>
 <button id="bSet">บันทึกงบและวัน</button>
-</details>
+</section>
+<section><h2>จัดการรายชื่อ</h2><ul id="alist"></ul></section>
+</div>
 </main><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
@@ -240,18 +251,23 @@ function el(tag,text){var e=document.createElement(tag);e.textContent=text;retur
 async function load(){
   var s=await call('state'),old=$('who').value,done=0;
   $('who').replaceChildren(new Option('เลือกชื่อของคุณ',''));
-  $('list').replaceChildren();
+  $('list').replaceChildren();$('alist').replaceChildren();
   s.people.forEach(function(p){
     $('who').add(new Option(p.name,p.id));
     if(p.opened)done++;
-    var li=el('li',''),right=el('span',p.opened?'จับแล้ว ':'ยังไม่จับ ');
+    var state=p.opened?'จับแล้ว ':'ยังไม่จับ ';
+    var row=el('li','');row.append(el('span',p.name),el('span',p.ready?state:'ลงชื่อแล้ว'));$('list').append(row);
+    var li=el('li',''),right=el('span',state);
     if(p.hasPin){var b=el('button','รีเซ็ต PIN');b.onclick=function(){if($('key').value)admin('resetpin',{id:p.id});else alert('ใส่รหัสผู้ดูแลก่อน')};right.append(b)}
     var del=el('button','ลบ');del.onclick=function(){if(!$('key').value)alert('ใส่รหัสผู้ดูแลก่อน');else if(confirm('ลบ '+p.name+' ไหม ผลสุ่มเดิมจะถูกล้าง'))admin('remove',{id:p.id})};right.append(del);
-    li.append(el('span',p.name),right);$('list').append(li);
+    li.append(el('span',p.name),right);$('alist').append(li);
   });
   $('who').value=old;
-  $('join').hidden=s.people.some(function(p){return p.ready});
-  $('count').textContent='จับแล้ว '+done+' จาก '+s.people.length+' คน';
+  var drawn=s.people.some(function(p){return p.ready});
+  $('join').hidden=drawn;
+  $('login').hidden=!drawn||!$('gift').hidden;
+  $('step').textContent=drawn?'ขั้นที่ 2: เลือกชื่อ ใส่ PIN แล้วเปิดดูบัดดี้':'ขั้นที่ 1: ลงชื่อ แล้วรอผู้ดูแลกดสุ่ม';
+  $('count').textContent=drawn?'จับแล้ว '+done+' จาก '+s.people.length+' คน':'ลงชื่อแล้ว '+s.people.length+' คน';
   var c=s.settings;
   $('info').textContent=c.budget?'งบของขวัญ '+c.budget:'';
   if(!$('budget').value)$('budget').value=c.budget||'';
@@ -315,6 +331,13 @@ function me(extra){
     await load();
   });
 }
+function tab(a){
+  $('admin').hidden=!a;$('student').hidden=a;
+  $('tAdmin').className=a?'on':'';$('tStudent').className=a?'':'on';
+  run(load);
+}
+$('tAdmin').onclick=function(){tab(true)};
+$('tStudent').onclick=function(){tab(false)};
 $('go').onclick=function(){me()};
 $('bJoin').onclick=function(){run(async function(){
   var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
