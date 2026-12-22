@@ -13,6 +13,7 @@ async function init(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, pin TEXT, salt TEXT, fails INTEGER DEFAULT 0, target INTEGER UNIQUE, opened INTEGER DEFAULT 0, wish TEXT DEFAULT \'\')'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)')
   ]);
+  try { await db.prepare("ALTER TABLE people ADD COLUMN msg TEXT DEFAULT ''").run(); } catch {}
 }
 
 function rand(n) {
@@ -32,7 +33,7 @@ async function shuffle(db) {
     [ids[i], ids[j]] = [ids[j], ids[i]];
   }
   await db.batch([
-    db.prepare('UPDATE people SET target = NULL, opened = 0'),
+    db.prepare('UPDATE people SET target = NULL, opened = 0, msg = \'\''),
     ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[(i + 1) % ids.length], id))
   ]);
   return true;
@@ -70,9 +71,11 @@ async function api(req, env, path) {
     if (await hash(me.salt + pin) !== me.pin) return fail('PIN ไม่ถูกต้อง', 401);
 
     const wish = typeof body.wish === 'string' ? body.wish.slice(0, 200) : null;
-    await db.prepare('UPDATE people SET fails = 0, opened = 1, wish = COALESCE(?, wish) WHERE id = ?').bind(wish, me.id).run();
+    const msg = typeof body.msg === 'string' ? body.msg.slice(0, 200) : null;
+    await db.prepare('UPDATE people SET fails = 0, opened = 1, wish = COALESCE(?, wish), msg = COALESCE(?, msg) WHERE id = ?').bind(wish, msg, me.id).run();
+    const from = await db.prepare('SELECT msg FROM people WHERE target = ?').bind(me.id).first();
     const buddy = await db.prepare('SELECT name, wish FROM people WHERE id = ?').bind(me.target).first();
-    return json({ name: me.name, wish: wish ?? me.wish, buddy });
+    return json({ name: me.name, wish: wish ?? me.wish, msg: msg ?? me.msg, inbox: from?.msg || '', buddy });
   }
 
   // ส่วนผู้ดูแล
@@ -135,13 +138,25 @@ ul{list-style:none;padding:0;margin:0}
 li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-radius:10px}
 li:nth-child(odd){background:#f6efe0}
 li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow:none;background:var(--ink)}
-[hidden]{display:none}
+[hidden]{display:none!important}
+#count2{display:flex;gap:8px;justify-content:center;margin:0 0 20px;color:#fff;text-align:center}
+#count2 b{display:block;min-width:68px;background:var(--card);color:var(--red);border-radius:12px;font:500 1.7rem Mitr,sans-serif;padding:6px}
+#open{background:none;box-shadow:none;color:var(--ink)}
+#open .box{display:block;margin:40px auto 14px}
+.shake .box{animation:shake .45s}
+@keyframes shake{20%,60%{transform:rotate(-12deg) scale(1.1)}40%,80%{transform:rotate(12deg) scale(1.1)}}
+.bit{position:fixed;top:-12px;width:9px;height:14px;pointer-events:none;z-index:9;animation:fall linear forwards}
+@keyframes fall{to{transform:translate(var(--x),105vh) rotate(720deg)}}
+#inbox{background:#fdf0c8;border-radius:12px;padding:10px}
+#mute{background:var(--ink)}
+@media(prefers-reduced-motion:reduce){.bit{display:none}.shake .box{animation:none}}
 @keyframes pop{from{transform:scale(.6);opacity:0}}
 @media(prefers-reduced-motion:reduce){#gift{animation:none}}
 </style></head><body><main>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
 <h1>จับบัดดี้ปีใหม่ ม.5/6</h1>
 <p id="info"></p>
+<div id="count2"></div>
 <section id="login">
 <h2>จับบัดดี้ของฉัน</h2>
 <select id="who"></select>
@@ -150,9 +165,16 @@ li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow
 <button id="go">เปิดดูบัดดี้</button>
 </section>
 <section id="gift" hidden>
+<button id="open"><span class="box" aria-hidden="true"><i></i><i></i></span><span id="tap"></span></button>
+<div id="inside" hidden>
 <p id="hello"></p><div id="buddy"></div><p id="bwish"></p>
+<p id="inbox"></p>
+<textarea id="msg" maxlength="200" placeholder="ข้อความลับถึงบัดดี้ (เขาจะไม่เห็นชื่อคุณ)"></textarea>
+<button id="send">ส่งข้อความลับ</button>
 <textarea id="wish" maxlength="200" placeholder="ของขวัญที่ฉันอยากได้ (บัดดี้ที่จับได้เราจะเห็น)"></textarea>
 <button id="save">บันทึกของที่อยากได้</button>
+</div>
+<button id="mute">ปิดเสียง</button>
 <button id="close">ปิด</button>
 </section>
 <section><h2 id="count">สถานะ</h2><ul id="list"></ul></section>
@@ -162,7 +184,7 @@ li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow
 <button id="bNames">บันทึกรายชื่อ (ล้างผลเดิม)</button>
 <button id="bDraw">สุ่มจับและเปิดระบบ</button>
 <input id="budget" placeholder="งบของขวัญ เช่น 100-200 บาท">
-<input id="date" placeholder="วันแลกของขวัญ">
+<label>วันและเวลาแลกของขวัญ<input id="date" type="datetime-local"></label>
 <button id="bSet">บันทึกงบและวัน</button>
 </details>
 </main><script>
@@ -188,30 +210,80 @@ async function load(){
   $('who').value=old;
   $('count').textContent='จับแล้ว '+done+' จาก '+s.people.length+' คน';
   var c=s.settings;
-  $('info').textContent=[c.budget&&'งบ '+c.budget,c.date&&'แลกของขวัญ '+c.date].filter(Boolean).join(' / ');
+  $('info').textContent=c.budget?'งบของขวัญ '+c.budget:'';
+  if(!$('budget').value)$('budget').value=c.budget||'';
+  if(!$('date').value)$('date').value=c.date||'';
+  when=c.date?new Date(c.date+'+07:00').getTime():0;
+  tick();
 }
 async function run(fn){try{await fn()}catch(e){alert(e.message)}}
 function admin(cmd,data){
   run(async function(){var r=await call('admin/'+cmd,Object.assign({key:$('key').value},data));alert(r.message);await load()});
 }
-function me(wish){
+var when=0,taps=0,sound=true,audio;
+function tick(){
+  var box=$('count2');box.replaceChildren();
+  if(!when)return;
+  var t=Math.floor((when-Date.now())/1000);
+  if(t<=0){box.textContent='ถึงเวลาแลกของขวัญแล้ว';return}
+  [[t/86400,'วัน'],[t/3600%24,'ชั่วโมง'],[t/60%60,'นาที'],[t%60,'วินาที']].forEach(function(x){
+    var d=el('div',x[1]);d.prepend(el('b',Math.floor(x[0])));box.append(d);
+  });
+}
+setInterval(tick,1000);
+function beep(f,at,len){
+  if(!sound)return;
+  try{
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    audio.resume();
+    var o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime+at;
+    o.type='triangle';o.frequency.value=f;
+    g.gain.setValueAtTime(.2,t);g.gain.exponentialRampToValueAtTime(.001,t+len);
+    o.connect(g);g.connect(audio.destination);o.start(t);o.stop(t+len);
+  }catch(e){}
+}
+function party(){
+  [523,659,784,1047].forEach(function(f,i){beep(f,i*.12,.5)});
+  for(var i=0;i<100;i++){
+    var b=document.createElement('i');b.className='bit';
+    b.style.left=Math.random()*100+'vw';
+    b.style.background=['#ffcb52','#d62f4b','#4cc9f0','#80ed99','#ff7ab6'][i%5];
+    b.style.setProperty('--x',(Math.random()*160-80)+'px');
+    b.style.animationDuration=(2+Math.random()*2)+'s';
+    document.body.append(b);
+    setTimeout(function(x){x.remove()},4500,b);
+  }
+}
+function me(extra){
   run(async function(){
     var d={id:$('who').value,pin:$('pin').value};
     if(!d.id)throw Error('เลือกชื่อก่อน');
-    if(wish!==undefined)d.wish=wish;
+    Object.assign(d,extra);
     var r=await call('me',d);
     $('login').hidden=true;$('gift').hidden=false;
+    if(!extra){taps=0;$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
+    $('msg').value=r.msg;
+    $('inbox').textContent=r.inbox?'ข้อความลับถึงคุณ: '+r.inbox:'ยังไม่มีข้อความลับถึงคุณ';
     $('hello').textContent=r.name+' บัดดี้ของคุณคือ';
     $('buddy').textContent=r.buddy.name;
     $('bwish').textContent='อยากได้: '+(r.buddy.wish||'ยังไม่ได้บอก');
     $('wish').value=r.wish;
-    if(wish!==undefined)alert('บันทึกแล้ว');
+    if(extra)alert('บันทึกแล้ว');
     await load();
   });
 }
 $('go').onclick=function(){me()};
-$('save').onclick=function(){me($('wish').value)};
-$('close').onclick=function(){$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent=''};
+$('save').onclick=function(){me({wish:$('wish').value})};
+$('send').onclick=function(){me({msg:$('msg').value})};
+$('open').onclick=function(){
+  if(taps>2)return;
+  taps++;beep(220+taps*110,0,.2);
+  var o=$('open');o.classList.remove('shake');void o.offsetWidth;o.classList.add('shake');
+  if(taps<3){$('tap').textContent='อีก '+(3-taps)+' ครั้ง';return}
+  setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;party()},450);
+};
+$('mute').onclick=function(){sound=!sound;this.textContent=sound?'ปิดเสียง':'เปิดเสียง'};
+$('close').onclick=function(){$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent='';$('msg').value='';$('wish').value='';$('inbox').textContent=''};
 $('bNames').onclick=function(){if(confirm('รายชื่อ ผลจับ และ PIN เดิมจะถูกลบทั้งหมด ยืนยันไหม'))admin('names',{names:$('names').value})};
 $('bDraw').onclick=function(){if(confirm('สุ่มใหม่จะเปลี่ยนคู่ทุกคน ยืนยันไหม'))admin('draw')};
 $('bSet').onclick=function(){admin('settings',{budget:$('budget').value,date:$('date').value})};
