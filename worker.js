@@ -171,6 +171,22 @@ li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow
 @media(prefers-reduced-motion:reduce){.bit{display:none}.shake .box{animation:none}}
 @keyframes pop{from{transform:scale(.6);opacity:0}}
 @media(prefers-reduced-motion:reduce){#gift{animation:none}}
+body::after{content:"";position:fixed;inset:-200px 0 0;z-index:8;pointer-events:none;opacity:.7;background:radial-gradient(circle,#fff 2.5px,transparent 4px) 0 0/130px 200px,radial-gradient(circle,#fff 1.5px,transparent 3px) 60px 90px/90px 200px;animation:snow 9s linear infinite}
+@keyframes snow{to{transform:translateY(200px)}}
+main>.box,#open .box{animation:bob 2.4s ease-in-out infinite}
+#open.shake .box{animation:shake .45s}
+@keyframes bob{50%{transform:translateY(-10px) rotate(3deg)}}
+h1{animation:glow 2.5s ease-in-out infinite alternate}
+@keyframes glow{to{text-shadow:0 3px 0 #a81d38,0 0 22px #ffcb52}}
+section,details{animation:rise .6s ease both}
+#login{animation-delay:.1s}
+@keyframes rise{from{transform:translateY(24px);opacity:0}}
+button{transition:filter .2s,transform .1s}
+button:hover{filter:brightness(1.12)}
+#buddy.win{animation:win .7s cubic-bezier(.2,1.8,.4,1),halo 1.4s .7s ease-in-out infinite alternate}
+@keyframes win{from{transform:scale(.3) rotate(-10deg)}}
+@keyframes halo{to{box-shadow:0 0 28px 6px #ffcb52}}
+@media(prefers-reduced-motion:reduce){body::after,h1,section,details,main>.box,#open .box,#buddy.win{animation:none!important}}
 </style></head><body><main>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
 <h1>จับบัดดี้ปีใหม่ ม.5/6</h1>
@@ -247,7 +263,7 @@ async function run(fn){try{await fn()}catch(e){alert(e.message)}}
 function admin(cmd,data){
   run(async function(){var r=await call('admin/'+cmd,Object.assign({key:$('key').value},data));alert(r.message);await load()});
 }
-var when=0,taps=0,sound=true,audio;
+var when=0,taps=0,real='',spin=0,sound=true,audio;
 function tick(){
   var box=$('count2');box.replaceChildren();
   if(!when)return;
@@ -292,7 +308,7 @@ function me(extra){
     $('msg').value=r.msg;
     $('inbox').textContent=r.inbox?'ข้อความลับถึงคุณ: '+r.inbox:'ยังไม่มีข้อความลับถึงคุณ';
     $('hello').textContent=r.name+' บัดดี้ของคุณคือ';
-    $('buddy').textContent=r.buddy.name;
+    clearTimeout(spin);real=r.buddy.name;$('buddy').textContent=real;
     $('bwish').textContent='อยากได้: '+(r.buddy.wish||'ยังไม่ได้บอก');
     $('wish').value=r.wish;
     if(extra)alert('บันทึกแล้ว');
@@ -311,10 +327,18 @@ $('open').onclick=function(){
   taps++;beep(220+taps*110,0,.2);
   var o=$('open');o.classList.remove('shake');void o.offsetWidth;o.classList.add('shake');
   if(taps<3){$('tap').textContent='อีก '+(3-taps)+' ครั้ง';return}
-  setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;party()},450);
+  setTimeout(function(){if($('gift').hidden)return;o.hidden=true;$('inside').hidden=false;roll(0)},450);
 };
+function roll(n){
+  var b=$('buddy'),list=$('who').options;
+  if(n>=22){b.textContent=real;b.classList.add('win');party();return}
+  b.classList.remove('win');
+  b.textContent=list[1+Math.floor(Math.random()*(list.length-1))].text;
+  beep(500+n*20,0,.06);
+  spin=setTimeout(roll,50+n*n*.6,n+1);
+}
 $('mute').onclick=function(){sound=!sound;this.textContent=sound?'ปิดเสียง':'เปิดเสียง'};
-$('close').onclick=function(){$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent='';$('msg').value='';$('wish').value='';$('inbox').textContent=''};
+$('close').onclick=function(){clearTimeout(spin);$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent='';$('msg').value='';$('wish').value='';$('inbox').textContent=''};
 $('bNames').onclick=function(){if(confirm('รายชื่อ ผลจับ และ PIN เดิมจะถูกลบทั้งหมด ยืนยันไหม'))admin('names',{names:$('names').value})};
 $('bDraw').onclick=function(){if(confirm('สุ่มใหม่จะเปลี่ยนคู่ทุกคน ยืนยันไหม'))admin('draw')};
 $('bSet').onclick=function(){admin('settings',{budget:$('budget').value,date:$('date').value})};
