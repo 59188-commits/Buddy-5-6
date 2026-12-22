@@ -1,5 +1,7 @@
 // Buddy ปีใหม่ ม.5/6 : Cloudflare Worker + D1 (binding: DB, secret: ADMIN_KEY)
 
+import song from './song.mp3';
+
 const json = (d, s = 200) => Response.json(d, { status: s });
 const fail = (m, s = 400) => json({ error: m }, s);
 
@@ -96,6 +98,7 @@ async function api(req, env, path) {
   if (!env.ADMIN_KEY) return fail('ยังไม่ได้ตั้งค่า ADMIN_KEY', 500);
   if (await hash(String(body.key || '')) !== await hash(env.ADMIN_KEY)) return fail('รหัสผู้ดูแลไม่ถูกต้อง', 401);
 
+  if (path === '/api/admin/check') return json({ ok: true });
   if (path === '/api/admin/names') {
     const names = [...new Set(String(body.names || '').split('\n').map(x => x.trim().slice(0, 60)).filter(Boolean))];
     if (names.length < 3 || names.length > 80) return fail('ใส่รายชื่อ 3 ถึง 80 คน (ชื่อห้ามซ้ำ)');
@@ -252,6 +255,26 @@ button:active{scale:.96}
 #tvBig{font:500 clamp(2.4rem,9vw,8rem)/1.35 Mitr,sans-serif;color:var(--gold);white-space:pre-line;text-shadow:0 6px 0 #a81d38}
 #tvSub{font-size:clamp(1.1rem,2.6vw,2.2rem);margin:0;white-space:pre-line}
 #tvPrize,#tvGo{max-width:420px}
+#music{position:fixed;right:12px;bottom:12px;z-index:10;width:auto;margin:0;padding:6px 14px;font-size:14px;background:#101f4a;border:2px solid #ffcb52}
+.lights{position:fixed;top:env(safe-area-inset-top,0);left:0;right:0;z-index:6;display:flex;justify-content:space-around;border-top:2px solid #ffffff55;pointer-events:none}
+.lights b{width:9px;height:14px;border-radius:50%;background:var(--c);box-shadow:0 0 12px 3px var(--c);animation:twinkle 1.4s ease-in-out infinite alternate}
+@keyframes twinkle{to{opacity:.25;box-shadow:0 0 2px var(--c)}}
+.star{position:fixed;top:8%;left:-140px;width:120px;height:2px;z-index:6;pointer-events:none;background:linear-gradient(90deg,transparent,#fff);animation:shoot 7s ease-in infinite}
+@keyframes shoot{0%{transform:translate(0,0) rotate(18deg)}18%,100%{transform:translate(140vw,46vw) rotate(18deg)}}
+.spark{position:fixed;width:8px;height:8px;margin:-4px;z-index:11;pointer-events:none;background:#ffcb52;clip-path:polygon(50% 0,62% 38%,100% 50%,62% 62%,50% 100%,38% 62%,0 50%,38% 38%);animation:spark .7s ease-out forwards}
+@keyframes spark{to{transform:translate(var(--x),var(--y)) scale(.2) rotate(180deg);opacity:0}}
+section{transition:opacity .6s,translate .6s cubic-bezier(.3,1.4,.5,1)}
+section.wait{opacity:0;translate:0 40px}
+#count2 b.flip{animation:flip .5s ease}
+@keyframes flip{from{transform:perspective(200px) rotateX(-90deg)}}
+h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:sweep 5s linear infinite}
+@keyframes sweep{from{background-position:100% 0}to{background-position:0 0}}
+#tv h2{background:none;color:#fff}
+#tv:not([hidden]) #tvBig{animation:breathe 2.2s ease-in-out infinite alternate}
+@keyframes breathe{to{scale:1.05}}
+#login{animation:rise .6s ease both,edge 2s ease-in-out infinite alternate}
+@keyframes edge{to{box-shadow:0 0 28px 4px #ffcb52aa}}
+@media(prefers-reduced-motion:reduce){.spark,.star{display:none}}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -290,8 +313,13 @@ button:active{scale:.96}
 <section id="wbox" hidden><h2>ผู้ได้รับรางวัล</h2><ul id="winners"></ul></section>
 </div>
 <div id="admin" hidden>
-<section><h2>ผู้ดูแล</h2>
+<section id="gate"><h2>ผู้ดูแล</h2>
 <input id="key" type="password" placeholder="รหัสผู้ดูแล">
+<button id="bLogin">เข้าสู่ระบบ</button>
+</section>
+<div id="panel" hidden>
+<section><h2>ตั้งค่า</h2>
+<button id="bLogout">ออกจากระบบ</button>
 <textarea id="names" rows="8" placeholder="รายชื่อ 1 คนต่อ 1 บรรทัด (40 คน)"></textarea>
 <button id="bNames">บันทึกรายชื่อ (ล้างผลเดิม)</button>
 <button id="bDraw">สุ่มจับและเปิดระบบ</button>
@@ -308,12 +336,14 @@ button:active{scale:.96}
 </section>
 <section><h2>จัดการรายชื่อ</h2><ul id="alist"></ul></section>
 </div>
+</div>
 </main><div id="tv" hidden>
 <nav><button data-s="home">ต้อนรับ</button><button data-s="lucky">สุ่มรางวัล</button><button data-s="pair">เรียกคู่</button><button data-s="win">ผู้โชคดี</button><button id="tvExit">ออก</button></nav>
 <h2 id="tvTitle"></h2><div id="tvBig"></div><p id="tvSub"></p>
 <input id="tvPrize" maxlength="60" placeholder="ชื่อรางวัล" hidden>
 <button id="tvGo" hidden></button>
 </div>
+<button id="music">เปิดเพลง</button>
 <div id="toast" role="status"></div><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
@@ -367,12 +397,12 @@ function admin(cmd,data){
 }
 var when=0,taps=0,real='',spin=0,sound=true,audio;
 function tick(){
-  var box=$('count2');box.replaceChildren();
+  var box=$('count2'),prev=Array.from(box.querySelectorAll('b'),function(e){return e.textContent});box.replaceChildren();
   if(!when)return;
   var t=Math.floor((when-Date.now())/1000);
   if(t<=0){box.textContent='ถึงเวลาแลกของขวัญแล้ว';return}
-  [[t/86400,'วัน'],[t/3600%24,'ชั่วโมง'],[t/60%60,'นาที'],[t%60,'วินาที']].forEach(function(x){
-    var d=el('div',x[1]);d.prepend(el('b',Math.floor(x[0])));box.append(d);
+  [[t/86400,'วัน'],[t/3600%24,'ชั่วโมง'],[t/60%60,'นาที'],[t%60,'วินาที']].forEach(function(x,i){
+    var v=Math.floor(x[0]),n=el('b',v),d=el('div',x[1]);if(prev[i]!==String(v))n.className='flip';d.prepend(n);box.append(d);
   });
 }
 setInterval(tick,1000);
@@ -417,7 +447,18 @@ function me(extra){
     await load();
   });
 }
+function lock(){$('panel').hidden=true;$('gate').hidden=false;$('key').value='';$('names').value=''}
+$('bLogin').onclick=function(){
+  run(async function(){
+    if(!$('key').value)throw Error('ใส่รหัสผู้ดูแลก่อน');
+    await call('admin/check',{key:$('key').value});
+    $('gate').hidden=true;$('panel').hidden=false;
+  });
+};
+$('key').onkeydown=function(e){if(e.key==='Enter')$('bLogin').click()};
+$('bLogout').onclick=lock;
 function tab(a){
+  if(!a)lock();
   $('admin').hidden=!a;$('student').hidden=a;
   $('tAdmin').className=a?'on':'';$('tStudent').className=a?'':'on';
   run(load);
@@ -473,7 +514,7 @@ function spinTo(text){
 $('bTv').onclick=function(){
   if(!$('key').value)return alert('ใส่รหัสผู้ดูแลก่อน');
   pairs=null;$('tv').hidden=false;show('home');
-  var f=$('tv').requestFullscreen;if(f)f.call($('tv')).catch(function(){});
+  var f=document.documentElement.requestFullscreen;if(f)f.call(document.documentElement).catch(function(){});
 };
 $('tvExit').onclick=function(){$('tv').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
 document.querySelectorAll('#tv [data-s]').forEach(function(x){x.onclick=function(){show(x.dataset.s);run(load)}});
@@ -526,12 +567,48 @@ $('close').onclick=function(){clearTimeout(spin);$('gift').hidden=true;$('login'
 $('bNames').onclick=function(){if(confirm('รายชื่อ ผลจับ และ PIN เดิมจะถูกลบทั้งหมด ยืนยันไหม'))admin('names',{names:$('names').value})};
 $('bDraw').onclick=function(){if(confirm('สุ่มใหม่จะเปลี่ยนคู่ทุกคน ยืนยันไหม'))admin('draw')};
 $('bSet').onclick=function(){admin('settings',{budget:$('budget').value,date:$('date').value})};
+// เพลงพื้นหลัง: ใช้ Web Audio เพื่อให้คุมความดัง 25% ได้บน iPhone และวนต่อเนื่อง
+var musicOn=true,musicGain,songData=fetch('/song.mp3').then(function(r){return r.arrayBuffer()});
+function startMusic(){
+  audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+  if(musicOn)audio.resume();
+  if(musicGain)return;
+  musicGain=audio.createGain();musicGain.gain.value=.25;musicGain.connect(audio.destination);
+  songData.then(function(d){return new Promise(function(ok,no){audio.decodeAudioData(d,ok,no)})}).then(function(buf){
+    var src=audio.createBufferSource();src.buffer=buf;src.loop=true;src.connect(musicGain);src.start();
+    $('music').textContent=musicOn?'ปิดเพลง':'เปิดเพลง';
+  }).catch(function(){alert('โหลดเพลงไม่ได้')});
+}
+document.addEventListener('click',function(e){
+  if(e.target.id!=='music')return startMusic();
+  if(musicGain)musicOn=!musicOn;
+  startMusic();
+  musicGain.gain.value=musicOn?.25:0;
+  e.target.textContent=musicOn?'ปิดเพลง':'เปิดเพลง';
+},true);
+// ของตกแต่ง: ไฟประดับ ดาวตก ประกายตอนแตะ และการ์ดเลื่อนเข้าตอนปัดถึง
+var lights=el('div','');lights.className='lights';
+for(var i=0;i<16;i++){var bulb=el('b','');bulb.style.setProperty('--c',['#ffcb52','#ff5d73','#4cc9f0','#80ed99'][i%4]);bulb.style.animationDelay=(i%4)*.35+'s';lights.append(bulb)}
+var star=el('div','');star.className='star';document.body.append(lights,star);
+document.addEventListener('pointerdown',function(e){
+  for(var i=0;i<8;i++){
+    var p=el('i',''),a=i*Math.PI/4;p.className='spark';
+    p.style.left=e.clientX+'px';p.style.top=e.clientY+'px';
+    p.style.setProperty('--x',Math.cos(a)*45+'px');p.style.setProperty('--y',Math.sin(a)*45+'px');
+    document.body.append(p);setTimeout(function(x){x.remove()},700,p);
+  }
+});
+if(window.IntersectionObserver){
+  var seen=new IntersectionObserver(function(list){list.forEach(function(x){if(x.isIntersecting){x.target.classList.remove('wait');seen.unobserve(x.target)}})});
+  document.querySelectorAll('section').forEach(function(x){x.classList.add('wait');seen.observe(x)});
+}
 run(load);
 </script></body></html>`;
 
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
+    if (path === '/song.mp3') return new Response(song, { headers: { 'content-type': 'audio/mpeg', 'cache-control': 'public, max-age=86400' } });
     if (!path.startsWith('/api/')) return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     try {
       return await api(req, env, path);
