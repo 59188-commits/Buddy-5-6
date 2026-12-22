@@ -53,6 +53,18 @@ async function api(req, env, path) {
   if (req.method !== 'POST') return fail('ไม่พบหน้า', 404);
   const body = await req.json().catch(() => ({}));
 
+  if (path === '/api/join') {
+    const name = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+    const pin = String(body.pin || '');
+    if (!name) return fail('พิมพ์ชื่อก่อน');
+    if (!/^\d{4}$/.test(pin)) return fail('PIN ต้องเป็นตัวเลข 4 หลัก');
+    const salt = crypto.randomUUID();
+    // เพิ่มได้เฉพาะก่อนสุ่ม และไม่เกิน 80 คน
+    const r = await db.prepare('INSERT OR IGNORE INTO people (name, pin, salt) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM people WHERE target IS NOT NULL) AND (SELECT COUNT(*) FROM people) < 80')
+      .bind(name, await hash(salt + pin), salt).run();
+    return r.meta.changes ? json({ message: 'ลงชื่อแล้ว จำ PIN ไว้ รอผู้ดูแลกดสุ่ม' }) : fail('ลงชื่อไม่ได้ ชื่อนี้มีแล้วหรือปิดรับชื่อแล้ว');
+  }
+
   if (path === '/api/me') {
     const pin = String(body.pin || '');
     if (!/^\d{4}$/.test(pin)) return fail('PIN ต้องเป็นตัวเลข 4 หลัก');
@@ -90,6 +102,13 @@ async function api(req, env, path) {
       ...names.map((n, i) => db.prepare('INSERT INTO people (id, name) VALUES (?, ?)').bind(i + 1, n))
     ]);
     return json({ message: 'บันทึก ' + names.length + ' คนแล้ว' });
+  }
+  if (path === '/api/admin/remove') {
+    await db.batch([
+      db.prepare('DELETE FROM people WHERE id = ?').bind(Number(body.id)),
+      db.prepare("UPDATE people SET target = NULL, opened = 0, msg = ''")
+    ]);
+    return json({ message: 'ลบแล้ว ถ้าเคยสุ่มไปต้องกดสุ่มใหม่' });
   }
   if (path === '/api/admin/draw') {
     return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('ต้องมีรายชื่ออย่างน้อย 3 คน');
@@ -157,6 +176,12 @@ li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow
 <h1>จับบัดดี้ปีใหม่ ม.5/6</h1>
 <p id="info"></p>
 <div id="count2"></div>
+<section id="join" hidden>
+<h2>ลงชื่อเข้าร่วม</h2>
+<input id="jname" maxlength="60" placeholder="ชื่อเล่นและเลขที่ เช่น มายด์ 12">
+<input id="jpin" type="password" inputmode="numeric" maxlength="4" placeholder="ตั้ง PIN 4 หลัก">
+<button id="bJoin">ลงชื่อ</button>
+</section>
 <section id="login">
 <h2>จับบัดดี้ของฉัน</h2>
 <select id="who"></select>
@@ -205,9 +230,11 @@ async function load(){
     if(p.opened)done++;
     var li=el('li',''),right=el('span',p.opened?'จับแล้ว ':'ยังไม่จับ ');
     if(p.hasPin){var b=el('button','รีเซ็ต PIN');b.onclick=function(){if($('key').value)admin('resetpin',{id:p.id});else alert('ใส่รหัสผู้ดูแลก่อน')};right.append(b)}
-    li.append(el('span',p.id+'. '+p.name),right);$('list').append(li);
+    var del=el('button','ลบ');del.onclick=function(){if(!$('key').value)alert('ใส่รหัสผู้ดูแลก่อน');else if(confirm('ลบ '+p.name+' ไหม ผลสุ่มเดิมจะถูกล้าง'))admin('remove',{id:p.id})};right.append(del);
+    li.append(el('span',p.name),right);$('list').append(li);
   });
   $('who').value=old;
+  $('join').hidden=s.people.some(function(p){return p.ready});
   $('count').textContent='จับแล้ว '+done+' จาก '+s.people.length+' คน';
   var c=s.settings;
   $('info').textContent=c.budget?'งบของขวัญ '+c.budget:'';
@@ -273,6 +300,10 @@ function me(extra){
   });
 }
 $('go').onclick=function(){me()};
+$('bJoin').onclick=function(){run(async function(){
+  var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
+  $('jname').value='';$('jpin').value='';alert(r.message);await load();
+})};
 $('save').onclick=function(){me({wish:$('wish').value})};
 $('send').onclick=function(){me({msg:$('msg').value})};
 $('open').onclick=function(){
