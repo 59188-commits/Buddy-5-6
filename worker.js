@@ -16,6 +16,7 @@ async function init(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)')
   ]);
   await db.prepare('CREATE TABLE IF NOT EXISTS prizes (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE, name TEXT, prize TEXT)').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, giver INTEGER, mine INTEGER, text TEXT)').run();
   try { await db.prepare("ALTER TABLE people ADD COLUMN msg TEXT DEFAULT ''").run(); } catch {}
 }
 
@@ -26,21 +27,24 @@ function rand(n) {
   return a[0] % n;
 }
 
-// สับรายชื่อแล้วจับทีละสองคนเป็นคู่บัดดี้กัน (ต้องเป็นจำนวนคู่)
+// สับรายชื่อแล้วต่อเป็นวงเดียว: ไม่จับได้ตัวเอง ไม่ซ้ำ ไม่จับกันเป็นคู่
 async function shuffle(db) {
   const { results } = await db.prepare('SELECT id FROM people').all();
   const ids = results.map(r => r.id);
-  if (ids.length < 2 || ids.length % 2) return false;
+  if (ids.length < 3) return false;
   for (let i = ids.length - 1; i > 0; i--) {
     const j = rand(i + 1);
     [ids[i], ids[j]] = [ids[j], ids[i]];
   }
   await db.batch([
     db.prepare('UPDATE people SET target = NULL, opened = 0, msg = \'\''),
-    ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[i ^ 1], id))
+    db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat'),
+    ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[(i + 1) % ids.length], id))
   ]);
   return true;
 }
+
+const PAIRS = 'SELECT a.name AS giver, b.name AS receiver FROM people a JOIN people b ON a.target = b.id ORDER BY a.id';
 
 async function api(req, env, path) {
   const db = env.DB;
@@ -52,7 +56,9 @@ async function api(req, env, path) {
       db.prepare('SELECT k, v FROM settings')
     ]);
     const w = await db.prepare('SELECT name, prize FROM prizes ORDER BY id DESC').all();
-    return json({ winners: w.results, people: p.results, settings: Object.fromEntries(s.results.map(r => [r.k, r.v])) });
+    const settings = Object.fromEntries(s.results.map(r => [r.k, r.v]));
+    const answers = settings.reveal === '1' ? (await db.prepare(PAIRS).all()).results : [];
+    return json({ answers, winners: w.results, people: p.results, settings });
   }
   if (req.method !== 'POST') return fail('ไม่พบหน้า', 404);
   const body = await req.json().catch(() => ({}));
@@ -87,11 +93,17 @@ async function api(req, env, path) {
     if (await hash(me.salt + pin) !== me.pin) return fail('PIN ไม่ถูกต้อง', 401);
 
     const wish = typeof body.wish === 'string' ? body.wish.slice(0, 200) : null;
-    const msg = typeof body.msg === 'string' ? body.msg.slice(0, 200) : null;
-    await db.prepare('UPDATE people SET fails = 0, opened = 1, wish = COALESCE(?, wish), msg = COALESCE(?, msg) WHERE id = ?').bind(wish, msg, me.id).run();
-    const from = await db.prepare('SELECT msg FROM people WHERE target = ?').bind(me.id).first();
+    await db.prepare('UPDATE people SET fails = 0, opened = 1, wish = COALESCE(?, wish) WHERE id = ?').bind(wish, me.id).run();
+    const santa = await db.prepare('SELECT id FROM people WHERE target = ?').bind(me.id).first();
+    const text = String(body.text || '').trim().slice(0, 200);
+    if (text) {
+      // mine = 1 คือข้อความจากคนให้, 0 คือจากคนรับ
+      const toBuddy = body.to === 'buddy';
+      await db.prepare('INSERT INTO chat (giver, mine, text) VALUES (?, ?, ?)').bind(toBuddy ? me.id : santa.id, toBuddy ? 1 : 0, text).run();
+    }
+    const thread = async (giver) => (await db.prepare('SELECT mine, text FROM (SELECT id, mine, text FROM chat WHERE giver = ? ORDER BY id DESC LIMIT 30) ORDER BY id').bind(giver).all()).results;
     const buddy = await db.prepare('SELECT name, wish FROM people WHERE id = ?').bind(me.target).first();
-    return json({ name: me.name, wish: wish ?? me.wish, msg: msg ?? me.msg, inbox: from?.msg || '', buddy });
+    return json({ name: me.name, wish: wish ?? me.wish, buddy, toBuddy: await thread(me.id), toSanta: await thread(santa.id) });
   }
 
   // ส่วนผู้ดูแล
@@ -105,6 +117,7 @@ async function api(req, env, path) {
     await db.batch([
       db.prepare('DELETE FROM people'),
       db.prepare('DELETE FROM prizes'),
+      db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat'),
       ...names.map((n, i) => db.prepare('INSERT INTO people (id, name) VALUES (?, ?)').bind(i + 1, n))
     ]);
     return json({ message: 'บันทึก ' + names.length + ' คนแล้ว' });
@@ -112,7 +125,8 @@ async function api(req, env, path) {
   if (path === '/api/admin/remove') {
     await db.batch([
       db.prepare('DELETE FROM people WHERE id = ?').bind(Number(body.id)),
-      db.prepare("UPDATE people SET target = NULL, opened = 0, msg = ''")
+      db.prepare("UPDATE people SET target = NULL, opened = 0, msg = ''"),
+      db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat')
     ]);
     return json({ message: 'ลบแล้ว ถ้าเคยสุ่มไปต้องกดสุ่มใหม่' });
   }
@@ -129,12 +143,20 @@ async function api(req, env, path) {
     await db.prepare('DELETE FROM prizes').run();
     return json({ message: 'ล้างผลรางวัลแล้ว' });
   }
+  if (path === '/api/admin/clearchat') {
+    await db.prepare('DELETE FROM chat').run();
+    return json({ message: 'ล้างข้อความแล้ว' });
+  }
   if (path === '/api/admin/pairs') {
-    const { results } = await db.prepare('SELECT a.name AS a, b.name AS b FROM people a JOIN people b ON a.target = b.id WHERE a.id < b.id').all();
-    return results.length ? json({ pairs: results }) : fail('ยังไม่ได้สุ่มคู่');
+    const { results } = await db.prepare(PAIRS).all();
+    return results.length ? json({ pairs: results }) : fail('ยังไม่ได้สุ่ม');
+  }
+  if (path === '/api/admin/reveal') {
+    await db.prepare("INSERT OR REPLACE INTO settings (k, v) VALUES ('reveal', ?)").bind(body.on ? '1' : '0').run();
+    return json({ message: body.on ? 'เปิดเฉลยแล้ว ทุกคนเห็นได้' : 'ปิดเฉลยแล้ว' });
   }
   if (path === '/api/admin/draw') {
-    return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('จำนวนคนต้องเป็นเลขคู่ (ตอนนี้จับคู่ไม่ได้)');
+    return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('ต้องมีรายชื่ออย่างน้อย 3 คน');
   }
   if (path === '/api/admin/resetpin') {
     await db.prepare('UPDATE people SET pin = NULL, salt = NULL, fails = 0 WHERE id = ?').bind(Number(body.id)).run();
@@ -275,6 +297,10 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 #login{animation:rise .6s ease both,edge 2s ease-in-out infinite alternate}
 @keyframes edge{to{box-shadow:0 0 28px 4px #ffcb52aa}}
 @media(prefers-reduced-motion:reduce){.spark,.star{display:none}}
+.chat{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto;margin-top:8px}
+.chat p{margin:0;padding:6px 12px;border-radius:14px;background:#f0e8d6;align-self:flex-start;max-width:85%;overflow-wrap:anywhere;text-align:left}
+.chat p.me{align-self:flex-end;background:#d62f4b;color:#fff}
+#gift h2{margin-top:20px}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -300,9 +326,13 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 <button id="open"><span class="box" aria-hidden="true"><i></i><i></i></span><span id="tap"></span></button>
 <div id="inside" hidden>
 <p id="hello"></p><div id="buddy"></div><p id="bwish"></p>
-<p id="inbox"></p>
-<textarea id="msg" maxlength="200" placeholder="ข้อความถึงบัดดี้"></textarea>
-<button id="send">ส่งข้อความ</button>
+<h2>แชตกับคนที่ฉันต้องให้</h2><small>เขาไม่รู้ว่าเป็นคุณ</small>
+<div class="chat" id="c1"></div>
+<input id="t1" maxlength="200" placeholder="พิมพ์ข้อความ"><button id="s1">ส่ง</button>
+<h2>แชตกับคนที่ให้ของขวัญฉัน</h2><small>คุณไม่รู้ว่าเขาเป็นใคร</small>
+<div class="chat" id="c2"></div>
+<input id="t2" maxlength="200" placeholder="พิมพ์ข้อความ"><button id="s2">ส่ง</button>
+<button id="reload">โหลดข้อความใหม่</button>
 <textarea id="wish" maxlength="200" placeholder="ของขวัญที่ฉันอยากได้ (บัดดี้ที่จับได้เราจะเห็น)"></textarea>
 <button id="save">บันทึกของที่อยากได้</button>
 </div>
@@ -310,6 +340,7 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 <button id="close">ปิด</button>
 </section>
 <section><h2 id="count">สถานะ</h2><ul id="list"></ul></section>
+<section id="abox" hidden><h2>เฉลย: ใครให้ใคร</h2><ul id="answers"></ul></section>
 <section id="wbox" hidden><h2>ผู้ได้รับรางวัล</h2><ul id="winners"></ul></section>
 </div>
 <div id="admin" hidden>
@@ -328,6 +359,11 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 <button id="bSet">บันทึกงบและวัน</button>
 </section>
 <section><button id="bTv">เปิดโหมดจอ TV</button></section>
+<section><h2>เฉลยบัดดี้</h2>
+<button id="bReveal">เปิดเฉลยให้ทุกคนเห็น</button>
+<button id="bHide">ปิดเฉลย</button>
+<button id="bChat">ล้างข้อความลับทั้งหมด</button>
+</section>
 <section><h2>สุ่มแจกรางวัล</h2>
 <input id="prize" maxlength="60" placeholder="ชื่อรางวัล">
 <button id="bPrize">สุ่มผู้โชคดี</button>
@@ -338,7 +374,7 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 </div>
 </div>
 </main><div id="tv" hidden>
-<nav><button data-s="home">ต้อนรับ</button><button data-s="lucky">สุ่มรางวัล</button><button data-s="pair">เรียกคู่</button><button data-s="win">ผู้โชคดี</button><button id="tvExit">ออก</button></nav>
+<nav><button data-s="home">ต้อนรับ</button><button data-s="lucky">สุ่มรางวัล</button><button data-s="answer">เฉลย</button><button data-s="win">ผู้โชคดี</button><button id="tvExit">ออก</button></nav>
 <h2 id="tvTitle"></h2><div id="tvBig"></div><p id="tvSub"></p>
 <input id="tvPrize" maxlength="60" placeholder="ชื่อรางวัล" hidden>
 <button id="tvGo" hidden></button>
@@ -382,6 +418,8 @@ async function load(){
   $('login').hidden=!drawn||!$('gift').hidden;
   $('step').textContent=drawn?'ขั้นที่ 2: เลือกชื่อ ใส่ PIN แล้วเปิดดูบัดดี้':'ขั้นที่ 1: ลงชื่อ แล้วรอผู้ดูแลกดสุ่ม';
   $('count').textContent=drawn?'จับแล้ว '+done+' จาก '+s.people.length+' คน':'ลงชื่อแล้ว '+s.people.length+' คน';
+  $('abox').hidden=!s.answers.length;
+  $('answers').replaceChildren.apply($('answers'),s.answers.map(function(a){var li=el('li','');li.append(el('span',a.giver),el('span','ให้ '+a.receiver));return li}));
   $('wbox').hidden=!s.winners.length;
   $('winners').replaceChildren.apply($('winners'),s.winners.map(function(w){var li=el('li','');li.append(el('span',w.name),el('span',w.prize));return li}));
   var c=s.settings;
@@ -394,6 +432,12 @@ async function load(){
 async function run(fn){try{await fn()}catch(e){alert(e.message)}}
 function admin(cmd,data){
   run(async function(){var r=await call('admin/'+cmd,Object.assign({key:$('key').value},data));alert(r.message);await load()});
+}
+function draw(id,list,side){
+  var box=$(id);box.replaceChildren();
+  list.forEach(function(m){var p=el('p',m.text);if(m.mine===side)p.className='me';box.append(p)});
+  if(!list.length)box.append(el('small','ยังไม่มีข้อความ'));
+  box.scrollTop=box.scrollHeight;
 }
 var when=0,taps=0,real='',spin=0,sound=true,audio;
 function tick(){
@@ -437,13 +481,13 @@ function me(extra){
     var r=await call('me',d);
     $('login').hidden=true;$('gift').hidden=false;
     if(!extra){taps=0;$('open').classList.remove('lift','shake');$('open').removeAttribute('data-n');$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
-    $('msg').value=r.msg;
-    $('inbox').textContent=r.inbox?'ข้อความจากบัดดี้: '+r.inbox:'ยังไม่มีข้อความจากบัดดี้';
-    $('hello').textContent=r.name+' บัดดี้ของคุณคือ';
+    draw('c1',r.toBuddy,1);draw('c2',r.toSanta,0);
+    $('hello').textContent=r.name+' คุณต้องให้ของขวัญ';
     clearTimeout(spin);real=r.buddy.name;$('buddy').textContent=real;
     $('bwish').textContent='อยากได้: '+(r.buddy.wish||'ยังไม่ได้บอก');
     $('wish').value=r.wish;
-    if(extra)alert('บันทึกแล้ว');
+    if(extra&&extra.wish!==undefined)alert('บันทึกแล้ว');
+    if(extra&&extra.text){$('t1').value='';$('t2').value=''}
     await load();
   });
 }
@@ -479,13 +523,13 @@ $('bPrize').onclick=function(){
   }).finally(function(){btn.disabled=false});
 };
 $('bClear').onclick=function(){if(confirm('ล้างรายชื่อผู้ได้รางวัลทั้งหมดไหม')){$('lucky').hidden=true;admin('clearprize')}};
-var scene='home',pairs=null,pairNo=0,busy=false,last=null;
+var order=null,current=null,scene='home',busy=false,last=null;
 function paint(){
   if(busy||$('tv').hidden||!last)return;
   var t=$('tvTitle'),b=$('tvBig'),p=$('tvSub');
   $('tvPrize').hidden=scene!=='lucky';
-  $('tvGo').hidden=scene!=='lucky'&&scene!=='pair';
-  $('tvGo').textContent=scene==='lucky'?'สุ่มผู้โชคดี':'เรียกคู่ต่อไป';
+  $('tvGo').hidden=scene!=='lucky'&&scene!=='answer';
+  $('tvGo').textContent=scene==='lucky'?'สุ่มผู้โชคดี':(current?'เฉลยคนให้':'คนต่อไป');
   if(scene==='home'){
     t.textContent='จับบัดดี้ปีใหม่ ม.5/6';
     b.textContent=last.people.length+' คน';
@@ -498,7 +542,7 @@ function paint(){
 }
 function show(n){
   if(busy)return;
-  scene=n;$('tvTitle').textContent=n==='lucky'?'สุ่มแจกรางวัล':'คู่บัดดี้';
+  scene=n;$('tvTitle').textContent=n==='lucky'?'สุ่มแจกรางวัล':'เฉลยบัดดี้';order=null;current=null;
   $('tvBig').textContent='พร้อมไหม';$('tvSub').textContent='';paint();
 }
 function spinTo(text){
@@ -513,7 +557,7 @@ function spinTo(text){
 }
 $('bTv').onclick=function(){
   if(!$('key').value)return alert('ใส่รหัสผู้ดูแลก่อน');
-  pairs=null;$('tv').hidden=false;show('home');
+  $('tv').hidden=false;show('home');
   var f=document.documentElement.requestFullscreen;if(f)f.call(document.documentElement).catch(function(){});
 };
 $('tvExit').onclick=function(){$('tv').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
@@ -524,26 +568,37 @@ $('tvGo').onclick=function(){
     if(scene==='lucky'){
       var r=await call('admin/prize',{key:$('key').value,prize:$('tvPrize').value});
       $('tvSub').textContent='';await spinTo(r.winner);$('tvSub').textContent='ได้รับ '+r.prize;await load();
+    }else if(current){
+      $('tvSub').textContent='';await spinTo(current.giver);$('tvSub').textContent='เป็นคนให้ '+current.receiver;current=null;
     }else{
-      if(!pairs){
-        if(!confirm('จะเฉลยคู่บัดดี้บนจอ ทำในวันแลกของขวัญเท่านั้น ต่อไหม'))return;
-        pairs=(await call('admin/pairs',{key:$('key').value})).pairs.sort(function(){return Math.random()-.5});pairNo=0;
+      if(!order){
+        if(!confirm('จะเฉลยบนจอ ทำในวันแลกของขวัญเท่านั้น ต่อไหม'))return;
+        // เรียงตามวง: คนที่เพิ่งเฉลยว่าเป็นคนให้ จะเป็นผู้รับคนต่อไป
+        var list=(await call('admin/pairs',{key:$('key').value})).pairs,by={},done={};
+        list.forEach(function(p){by[p.receiver]=p});order=[];
+        list.forEach(function(p){for(var x=p;x&&!done[x.receiver];x=by[x.giver]){done[x.receiver]=1;order.push(x)}});
       }
-      if(pairNo>=pairs.length){$('tvBig').textContent='ครบทุกคู่แล้ว';$('tvSub').textContent='';return}
-      var x=pairs[pairNo++];$('tvSub').textContent='';
-      await spinTo(x.a+'\n'+x.b);$('tvSub').textContent='คู่ที่ '+pairNo+' จาก '+pairs.length;
+      current=order.shift()||null;
+      $('tvBig').textContent=current?current.receiver:'เฉลยครบแล้ว';
+      $('tvSub').textContent=current?'ใครเป็นคนให้ของขวัญคนนี้':'';
     }
+    paint();
   }).finally(function(){btn.disabled=false});
 };
 setInterval(paint,1000);
 setInterval(function(){if(!$('tv').hidden&&!busy)run(load)},5000);
+$('bReveal').onclick=function(){if(confirm('ทุกคนจะเห็นว่าใครให้ใคร เปิดเฉลยไหม'))admin('reveal',{on:true})};
+$('bHide').onclick=function(){admin('reveal',{on:false})};
 $('go').onclick=function(){me()};
 $('bJoin').onclick=function(){run(async function(){
   var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
   $('jname').value='';$('jpin').value='';alert(r.message);await load();
 })};
 $('save').onclick=function(){me({wish:$('wish').value})};
-$('send').onclick=function(){me({msg:$('msg').value})};
+$('s1').onclick=function(){if($('t1').value.trim())me({to:'buddy',text:$('t1').value})};
+$('s2').onclick=function(){if($('t2').value.trim())me({to:'santa',text:$('t2').value})};
+$('reload').onclick=function(){me({})};
+$('bChat').onclick=function(){if(confirm('ลบข้อความลับของทุกคนไหม'))admin('clearchat')};
 $('open').onclick=function(){
   if(taps>2)return;
   taps++;beep(220+taps*110,0,.2);this.dataset.n=taps;
@@ -563,7 +618,7 @@ function roll(n){
   spin=setTimeout(roll,50+n*n*.6,n+1);
 }
 $('mute').onclick=function(){sound=!sound;this.textContent=sound?'ปิดเสียง':'เปิดเสียง'};
-$('close').onclick=function(){clearTimeout(spin);$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent='';$('msg').value='';$('wish').value='';$('inbox').textContent=''};
+$('close').onclick=function(){clearTimeout(spin);$('gift').hidden=true;$('login').hidden=false;$('pin').value='';$('buddy').textContent='';$('wish').value='';$('t1').value='';$('t2').value='';$('c1').replaceChildren();$('c2').replaceChildren()};
 $('bNames').onclick=function(){if(confirm('รายชื่อ ผลจับ และ PIN เดิมจะถูกลบทั้งหมด ยืนยันไหม'))admin('names',{names:$('names').value})};
 $('bDraw').onclick=function(){if(confirm('สุ่มใหม่จะเปลี่ยนคู่ทุกคน ยืนยันไหม'))admin('draw')};
 $('bSet').onclick=function(){admin('settings',{budget:$('budget').value,date:$('date').value})};
