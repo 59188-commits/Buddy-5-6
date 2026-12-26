@@ -10,7 +10,9 @@ async function hash(text) {
   return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
+let ready;
 async function init(db) {
+  if (ready) return;
   await db.batch([
     db.prepare('CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, pin TEXT, salt TEXT, fails INTEGER DEFAULT 0, target INTEGER UNIQUE, opened INTEGER DEFAULT 0, wish TEXT DEFAULT \'\')'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)')
@@ -18,6 +20,7 @@ async function init(db) {
   await db.prepare('CREATE TABLE IF NOT EXISTS prizes (id INTEGER PRIMARY KEY, pid INTEGER UNIQUE, name TEXT, prize TEXT)').run();
   await db.prepare('CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, giver INTEGER, mine INTEGER, text TEXT)').run();
   try { await db.prepare("ALTER TABLE people ADD COLUMN msg TEXT DEFAULT ''").run(); } catch {}
+  ready = true;
 }
 
 function rand(n) {
@@ -38,10 +41,128 @@ async function shuffle(db) {
   }
   await db.batch([
     db.prepare('UPDATE people SET target = NULL, opened = 0, msg = \'\''),
-    db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat'),
+    ...clearShow(db), db.prepare('DELETE FROM chat'),
     ...ids.map((id, i) => db.prepare('UPDATE people SET target = ? WHERE id = ?').bind(ids[(i + 1) % ids.length], id))
   ]);
   return true;
+}
+
+// ---- เวทีเฉลย: จอ TV รีโมต และมือถือทุกเครื่องอ่านสถานะเดียวกันจากแถว 'stage' ----
+const SUSPENSE = 5200; // เวลาลุ้น (มิลลิวินาที) ก่อนชื่อจริงถูกส่งออกไป
+const AFTER = { drum: 'call', spin: 'prize' };
+const SCENES = ['home', 'lucky', 'answer', 'win'];
+const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+const putSetting = (db, k, v) => db.prepare('INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)').bind(k, v);
+
+function clearShow(db) {
+  const now = Date.now();
+  return [db.prepare("DELETE FROM settings WHERE k IN ('reveal', 'queue')"),
+    putSetting(db, 'stage', JSON.stringify({ phase: 'idle', scene: 'home', v: now, at: now }))];
+}
+
+// หมดเวลาลุ้นแล้วเลื่อนไปช่วงถัดไปเอง จอ TV กับมือถือจึงเฉลยพร้อมกัน
+function settle(st) {
+  if (!st) return { phase: 'idle', scene: 'home', v: 0, at: 0 };
+  if (!AFTER[st.phase] || Date.now() - st.at < SUSPENSE) return st;
+  return { ...st, phase: AFTER[st.phase], v: st.v + 1, at: st.at + SUSPENSE };
+}
+
+// สิ่งที่ทุกคนเห็นได้: ตัดชื่อคนให้และผู้โชคดีออกจนกว่าจะถึงเวลาเฉลย
+function view(st) {
+  const out = { ...st, age: Date.now() - st.at };
+  if (st.phase === 'ask' || st.phase === 'drum') delete out.giver;
+  if (st.phase === 'spin') delete out.winner;
+  if (AFTER[st.phase]) out.left = SUSPENSE - out.age;
+  return out;
+}
+
+async function getStage(db) {
+  const r = await db.prepare("SELECT v FROM settings WHERE k = 'stage'").first();
+  return settle(r && JSON.parse(r.v));
+}
+
+async function setStage(db, old, next) {
+  const now = Date.now(), st = { ...next, v: Math.max(now, old.v + 2), at: now };
+  await putSetting(db, 'stage', JSON.stringify(st)).run();
+  return st;
+}
+
+// คิวผู้รับ เรียงตามวง: คนที่เพิ่งออกมาให้ จะยืนรอรับเป็นคนต่อไป
+async function getQueue(db) {
+  const r = await db.prepare("SELECT v FROM settings WHERE k = 'queue'").first();
+  if (r) return JSON.parse(r.v);
+  const { results } = await db.prepare('SELECT id, target FROM people WHERE target IS NOT NULL ORDER BY id').all();
+  const giverOf = new Map(results.map(p => [p.target, p.id])), seen = new Set(), order = [];
+  for (const p of results) for (let x = p.id; giverOf.has(x) && !seen.has(x); x = giverOf.get(x)) { seen.add(x); order.push(x); }
+  const cut = order.length ? rand(order.length) : 0;
+  const q = { order: [...order.slice(cut), ...order.slice(0, cut)], done: [] };
+  // จำจุดเริ่มไว้เลย เปิดสองเครื่องพร้อมกันก็ได้คิวเดียวกัน
+  if (order.length) await db.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES ('queue', ?)").bind(JSON.stringify(q)).run();
+  return q;
+}
+
+function hintFor(name, level) {
+  const short = name.replace(/\s*\d+$/, '') || name;
+  const g = [...new Intl.Segmenter('th', { granularity: 'grapheme' }).segment(short)].map(x => x.segment);
+  return ['ชื่อยาว ' + g.length + ' ตัวอักษร', 'ขึ้นต้นด้วย “' + g[0] + '”', 'ลงท้ายด้วย “' + g[g.length - 1] + '”'].slice(0, level).join('  ·  ');
+}
+
+// มือถือถือสายรอไว้ ตอบกลับทันทีที่เวทีเปลี่ยน จึงใช้จำนวนคำขอน้อยกว่าการถามซ้ำ ๆ
+async function live(db, q) {
+  const tv = q.get('tv'), keys = tv === null ? "'stage'" : "'stage', 'c0', 'c1', 'c2', 'c3', 'c4'";
+  for (let n = 0; ; n++) {
+    const { results } = await db.prepare('SELECT k, v FROM settings WHERE k IN (' + keys + ')').all();
+    const row = Object.fromEntries(results.map(r => [r.k, r.v]));
+    const st = settle(row.stage && JSON.parse(row.stage));
+    const cheers = [0, 1, 2, 3, 4].map(i => Number(row['c' + i]) || 0);
+    if (String(st.v) !== q.get('v') || (tv !== null && cheers.join('.') !== tv) || n > 13)
+      return json(tv === null ? { stage: view(st) } : { stage: view(st), cheers });
+    const step = tv === null ? 1500 : 900;
+    await sleep(AFTER[st.phase] ? Math.max(30, Math.min(step, st.at + SUSPENSE - Date.now() + 20)) : step);
+  }
+}
+
+async function stageAct(db, body) {
+  let st = await getStage(db);
+  const act = String(body.act || ''), q = await getQueue(db);
+  const people = (await db.prepare('SELECT id, name, target FROM people').all()).results;
+  const { photo, ...base } = st;
+  const go = async next => { st = await setStage(db, st, next); };
+  const next = async id => {
+    id = q.order.includes(id) ? id : q.order.find(x => !q.done.includes(x));
+    await putSetting(db, 'queue', JSON.stringify(q)).run();
+    if (id === undefined) return go({ phase: 'end', total: q.order.length });
+    await go({
+      phase: 'ask', rid: id, receiver: people.find(p => p.id === id).name, giver: people.find(p => p.target === id).name,
+      n: q.done.filter(x => x !== id).length + 1, total: q.order.length
+    });
+  };
+  if (act === 'scene') await go({ phase: 'idle', scene: SCENES.includes(body.scene) ? body.scene : 'home' });
+  // กดซ้ำหรือกดพร้อมกันสองเครื่อง: รับเฉพาะคำสั่งที่เห็นสถานะล่าสุด
+  else if (act && body.v === st.v) {
+    if (['next', 'skip', 'restart'].includes(act) && !q.order.length) return fail('ยังไม่ได้สุ่มจับบัดดี้');
+    if (act === 'next') await next(Number(body.id));
+    else if (act === 'skip' && st.rid) {
+      q.order = [...q.order.filter(x => x !== st.rid), st.rid];
+      await next();
+    } else if (act === 'restart') {
+      q.done = [];
+      await putSetting(db, 'queue', JSON.stringify(q)).run();
+      await go({ phase: 'idle', scene: 'answer' });
+    } else if (act === 'drum' && st.phase === 'ask') await go({ ...base, phase: 'drum' });
+    else if (act === 'hint' && st.phase === 'ask') {
+      const level = Math.min(3, (st.level || 0) + 1);
+      await go({ ...base, level, hint: hintFor(st.giver, level) });
+    } else if (act === 'call' && (st.phase === 'call' || st.phase === 'prize')) await go({ ...base, again: (st.again || 0) + 1 });
+    else if (act === 'photo' && ['call', 'done', 'prize', 'end'].includes(st.phase)) await go({ ...base, photo: true });
+    else if (act === 'done' && st.phase === 'call') {
+      if (!q.done.includes(st.rid)) q.done.push(st.rid);
+      await putSetting(db, 'queue', JSON.stringify(q)).run();
+      await go({ ...base, phase: 'done' });
+    }
+  }
+  const names = new Map(people.map(p => [p.id, p.name]));
+  return json({ stage: view(st), queue: q.order.map(id => ({ id, name: names.get(id), done: q.done.includes(id) })) });
 }
 
 const PAIRS = 'SELECT a.name AS giver, b.name AS receiver FROM people a JOIN people b ON a.target = b.id ORDER BY a.id';
@@ -49,11 +170,13 @@ const PAIRS = 'SELECT a.name AS giver, b.name AS receiver FROM people a JOIN peo
 async function api(req, env, path) {
   const db = env.DB;
   await init(db);
+  if (path === '/api/live') return live(db, new URL(req.url).searchParams);
 
   if (path === '/api/state') {
     const [p, s] = await db.batch([
       db.prepare('SELECT id, name, pin IS NOT NULL AS hasPin, opened, target IS NOT NULL AS ready FROM people ORDER BY id'),
-      db.prepare('SELECT k, v FROM settings')
+      // ห้ามส่ง settings ทั้งหมด: แถว stage มีชื่อคนให้ที่ยังไม่เฉลย
+      db.prepare("SELECT k, v FROM settings WHERE k IN ('budget', 'date', 'reveal')")
     ]);
     const w = await db.prepare('SELECT name, prize FROM prizes ORDER BY id DESC').all();
     const settings = Object.fromEntries(s.results.map(r => [r.k, r.v]));
@@ -62,6 +185,14 @@ async function api(req, env, path) {
   }
   if (req.method !== 'POST') return fail('ไม่พบหน้า', 404);
   const body = await req.json().catch(() => ({}));
+
+  if (path === '/api/cheer') {
+    // กำลังใจจากมือถือ: 0-3 คืออีโมจิ, 4 คือคนให้กด "กำลังไป"
+    const add = [0, 1, 2, 3, 4].map(i => Math.max(0, Math.min(20, Math.floor(Number(body.c?.[i]) || 0))));
+    const sql = add.flatMap((n, i) => n ? [db.prepare('INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = CAST(v AS INTEGER) + ?').bind('c' + i, String(n), n)] : []);
+    if (sql.length) await db.batch(sql);
+    return json({ ok: true });
+  }
 
   if (path === '/api/join') {
     const name = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
@@ -117,7 +248,7 @@ async function api(req, env, path) {
     await db.batch([
       db.prepare('DELETE FROM people'),
       db.prepare('DELETE FROM prizes'),
-      db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat'),
+      ...clearShow(db), db.prepare('DELETE FROM chat'),
       ...names.map((n, i) => db.prepare('INSERT INTO people (id, name) VALUES (?, ?)').bind(i + 1, n))
     ]);
     return json({ message: 'บันทึก ' + names.length + ' คนแล้ว' });
@@ -126,7 +257,7 @@ async function api(req, env, path) {
     await db.batch([
       db.prepare('DELETE FROM people WHERE id = ?').bind(Number(body.id)),
       db.prepare("UPDATE people SET target = NULL, opened = 0, msg = ''"),
-      db.prepare("DELETE FROM settings WHERE k = 'reveal'"), db.prepare('DELETE FROM chat')
+      ...clearShow(db), db.prepare('DELETE FROM chat')
     ]);
     return json({ message: 'ลบแล้ว ถ้าเคยสุ่มไปต้องกดสุ่มใหม่' });
   }
@@ -137,6 +268,7 @@ async function api(req, env, path) {
     if (!results.length) return fail('ทุกคนได้รางวัลแล้ว');
     const w = results[rand(results.length)];
     await db.prepare('INSERT INTO prizes (pid, name, prize) VALUES (?, ?, ?)').bind(w.id, w.name, prize).run();
+    await setStage(db, await getStage(db), { phase: 'spin', winner: w.name, prize });
     return json({ winner: w.name, prize });
   }
   if (path === '/api/admin/clearprize') {
@@ -153,8 +285,10 @@ async function api(req, env, path) {
   }
   if (path === '/api/admin/reveal') {
     await db.prepare("INSERT OR REPLACE INTO settings (k, v) VALUES ('reveal', ?)").bind(body.on ? '1' : '0').run();
+    await setStage(db, await getStage(db), body.on ? { phase: 'all' } : { phase: 'idle', scene: 'home' });
     return json({ message: body.on ? 'เปิดเฉลยแล้ว ทุกคนเห็นได้' : 'ปิดเฉลยแล้ว' });
   }
+  if (path === '/api/admin/stage') return stageAct(db, body);
   if (path === '/api/admin/draw') {
     return await shuffle(db) ? json({ message: 'สุ่มเรียบร้อย เปิดให้จับแล้ว' }) : fail('ต้องมีรายชื่ออย่างน้อย 3 คน');
   }
@@ -209,11 +343,9 @@ li button{width:auto;margin:0 0 0 6px;padding:1px 10px;font-size:13px;box-shadow
 #open .box{display:block;margin:40px auto 14px}
 .shake .box{animation:shake .45s}
 @keyframes shake{20%,60%{transform:rotate(-12deg) scale(1.1)}40%,80%{transform:rotate(12deg) scale(1.1)}}
-.bit{position:fixed;top:-12px;width:9px;height:14px;pointer-events:none;z-index:9;animation:fall linear forwards}
-@keyframes fall{to{transform:translate(var(--x),105vh) rotate(720deg)}}
 #inbox{background:#fdf0c8;border-radius:12px;padding:10px}
 #mute{background:var(--ink)}
-@media(prefers-reduced-motion:reduce){.bit{display:none}.shake .box{animation:none}}
+@media(prefers-reduced-motion:reduce){.shake .box{animation:none}}
 @keyframes pop{from{transform:scale(.6);opacity:0}}
 @media(prefers-reduced-motion:reduce){#gift{animation:none}}
 body::after{content:"";position:fixed;inset:-200px 0 0;z-index:8;pointer-events:none;opacity:.7;background:radial-gradient(circle,#fff 2.5px,transparent 4px) 0 0/130px 200px,radial-gradient(circle,#fff 1.5px,transparent 3px) 60px 90px/90px 200px;animation:snow 9s linear infinite}
@@ -270,13 +402,6 @@ li:nth-child(2){animation-delay:.05s}li:nth-child(3){animation-delay:.1s}li:nth-
 .tabs button,.tabs button.on{background:transparent;transition:color .25s,scale .15s}
 button:active{scale:.96}
 @media(prefers-reduced-motion:reduce){.flash{display:none}}
-#tv{position:fixed;inset:0;z-index:7;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2vh;padding:80px 4vw 4vh;text-align:center;color:#fff;background:radial-gradient(circle at 50% 30%,#3552a8,#101f4a 70%)}
-#tv nav{position:absolute;top:10px;left:10px;right:10px;display:flex;gap:6px;justify-content:center}
-#tv nav button{width:auto;margin:0;font-size:14px;padding:8px 12px}
-#tv h2{font-size:clamp(1.6rem,5vw,4rem)}
-#tvBig{font:500 clamp(2.4rem,9vw,8rem)/1.35 Mitr,sans-serif;color:var(--gold);white-space:pre-line;text-shadow:0 6px 0 #a81d38}
-#tvSub{font-size:clamp(1.1rem,2.6vw,2.2rem);margin:0;white-space:pre-line}
-#tvPrize,#tvGo{max-width:420px}
 #music{position:fixed;right:12px;bottom:12px;z-index:10;width:auto;margin:0;padding:6px 14px;font-size:14px;background:#101f4a;border:2px solid #ffcb52}
 .lights{position:fixed;top:env(safe-area-inset-top,0);left:0;right:0;z-index:6;display:flex;justify-content:space-around;border-top:2px solid #ffffff55;pointer-events:none}
 .lights b{width:9px;height:14px;border-radius:50%;background:var(--c);box-shadow:0 0 12px 3px var(--c);animation:twinkle 1.4s ease-in-out infinite alternate}
@@ -291,9 +416,6 @@ section.wait{opacity:0;translate:0 40px}
 @keyframes flip{from{transform:perspective(200px) rotateX(-90deg)}}
 h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:sweep 5s linear infinite}
 @keyframes sweep{from{background-position:100% 0}to{background-position:0 0}}
-#tv h2{background:none;color:#fff}
-#tv:not([hidden]) #tvBig{animation:breathe 2.2s ease-in-out infinite alternate}
-@keyframes breathe{to{scale:1.05}}
 #login{animation:rise .6s ease both,edge 2s ease-in-out infinite alternate}
 @keyframes edge{to{box-shadow:0 0 28px 4px #ffcb52aa}}
 @media(prefers-reduced-motion:reduce){.spark,.star{display:none}}
@@ -301,6 +423,110 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 .chat p{margin:0;padding:6px 12px;border-radius:14px;background:#f0e8d6;align-self:flex-start;max-width:85%;overflow-wrap:anywhere;text-align:left}
 .chat p.me{align-self:flex-end;background:#d62f4b;color:#fff}
 #gift h2{margin-top:20px}
+/* ---- จอ TV: เวทีมีม่าน ---- */
+#fx{position:fixed;inset:0;width:100%;height:100%;z-index:9;pointer-events:none}
+#tv #fx{z-index:2}#live>:not(#fx){position:relative;z-index:1}#live #fx{z-index:0}
+#tv{position:fixed;inset:0;z-index:7;overflow:hidden;color:#fff;text-align:center;background:radial-gradient(ellipse 60% 26% at 50% 100%,#f7c65a55,transparent),radial-gradient(circle at 50% 36%,#3f60c4,#182b66 48%,#0b1638 86%)}
+#tv .beam{position:absolute;top:-12vh;left:50%;width:46vh;height:130vh;margin-left:-23vh;transform-origin:50% 0;background:linear-gradient(#ffe9ad66,#ffe9ad00 88%);clip-path:polygon(44% 0,56% 0,100% 100%,0 100%);transform:rotate(24deg);mix-blend-mode:screen;animation:sway 7s ease-in-out infinite alternate}
+#tv .beam+.beam{transform:rotate(-24deg);animation-name:sway2}
+@keyframes sway{to{transform:rotate(8deg)}}
+@keyframes sway2{to{transform:rotate(-8deg)}}
+#tv .cur{position:absolute;top:0;bottom:0;width:50.5%;z-index:1;background:linear-gradient(#0000 70%,#0006),repeating-linear-gradient(90deg,#5f0c20 0,#a81d38 1.6vw,#dc3a56 2.6vw,#a81d38 3.7vw,#5f0c20 5.05vw);box-shadow:0 0 50px #000a;transition:transform 1.7s cubic-bezier(.65,0,.2,1)}
+#tv .cur.l{left:0;transform-origin:0 0}#tv .cur.r{right:0;transform-origin:100% 0}
+#tv:not(.shut) .cur{transform:scaleX(.17)}
+#tv .valance{position:absolute;top:0;left:0;right:0;height:11vh;z-index:2;background:radial-gradient(ellipse 50% 100% at 50% 0,#c22a46 0 88%,#ffcb52 89% 97%,transparent 98%) 0 0/12.5vw 100%;filter:drop-shadow(0 8px 10px #0007)}
+#tvMain{position:absolute;inset:13vh 11vw 12.5vh;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1.6vh}
+#tv.shut #tvMain{inset:13vh 5vw 12.5vh}
+#tv.shut .cur{filter:brightness(.62)}
+#tvMain>*{max-width:100%}
+.t1{font:500 clamp(1.1rem,4.4vh,3.4rem)/1.5 Mitr,sans-serif}
+.t2{font-size:clamp(1rem,3.2vh,2.4rem);line-height:1.5}
+.dim{opacity:.82}
+.name{font:500 9rem/1.4 Mitr,sans-serif;color:#ffcb52;text-shadow:0 .05em 0 #a81d38,0 .12em .3em #0008;white-space:nowrap;width:100%;overflow-wrap:anywhere}
+.name.in{animation:land .8s cubic-bezier(.2,1.5,.4,1) .7s both}
+@keyframes land{from{transform:translateY(-30vh) scale(.5);opacity:0}}
+.name.roll{color:#fff;opacity:.9;animation:tremble .18s linear infinite}
+@keyframes tremble{25%{transform:translate(4px,-3px)}75%{transform:translate(-4px,3px)}}
+.tag{display:inline-block;background:#ffcb52;color:#1b2550;border-radius:99px;padding:.1em 1em;font:500 clamp(1rem,3vh,2.2rem)/1.6 Mitr,sans-serif}
+#tv .box,#live .box{flex:none;animation:bob 2.4s ease-in-out infinite}
+#tv .box{zoom:max(.75,100vh/660px);margin:40px auto 8px}
+.box u{position:absolute;inset:0;z-index:1;display:grid;place-items:center;font:500 46px/1 Mitr,sans-serif;color:#fff;text-decoration:none;text-shadow:0 3px 0 #6f1024}
+.box.quake{animation:quake .5s ease-in-out infinite!important}
+@keyframes quake{25%{transform:rotate(-9deg) translateY(-5px)}75%{transform:rotate(9deg) translateY(-5px)}}
+.box.lift::before{transform:translate(-18px,-55px) rotate(-28deg)}
+.box.lift i{opacity:0;transform:translateY(-60px)}
+.hintline{background:#0b1638cc;border-radius:14px;padding:.2em 1.2em}
+.walk{min-height:1.6em;color:#9df5b4;font-weight:600}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:2vw;width:100%}
+.pair .name{font-size:5rem}
+#tv .pair .box{animation:handover 1.5s cubic-bezier(.5,0,.3,1) both}
+@keyframes handover{from{transform:translateX(-20vw) rotate(-14deg)}60%{transform:translateX(0) translateY(-34px) rotate(8deg)}}
+.home{display:grid;grid-template-columns:auto auto;align-items:center;justify-content:center;gap:5vw;text-align:left}
+.qr{background:#fffdf8;border-radius:22px;padding:1.6vh;box-shadow:0 0 0 5px #ffcb52,0 16px 40px #0008}
+.qr svg{display:block;width:clamp(120px,34vh,420px);height:auto}
+.big{font:500 clamp(2.6rem,13vh,9rem)/1.25 Mitr,sans-serif;color:#ffcb52;text-shadow:0 .05em 0 #a81d38}
+.clock{display:flex;gap:1vw}
+.clock b{display:block;min-width:2em;text-align:center;background:#fffdf8;color:#d62f4b;border-radius:12px;font:500 clamp(1.3rem,5.4vh,3.6rem)/1.5 Mitr,sans-serif}
+.clock div{text-align:center;font-size:clamp(.8rem,2.2vh,1.5rem)}
+.wall{display:flex;flex-wrap:wrap;gap:.9vh;justify-content:center;max-height:24vh;overflow:hidden;margin-top:1.5vh}
+.wall span{border-radius:99px;padding:.1em .9em;font-size:calc(var(--n,1)*clamp(.8rem,2.3vh,1.6rem));background:#ffffff24;border:2px solid #ffffff40}
+.wall span.on{background:#ffcb52;color:#1b2550;border-color:#ffcb52;font-weight:600}
+.wall span.new{animation:pop .6s cubic-bezier(.2,1.8,.4,1)}
+.board{columns:3;column-gap:2vw;width:100%;text-align:left;max-height:62vh}
+.board.few{columns:1;width:auto;text-align:center}
+.board div{break-inside:avoid;padding:.12em .6em;border-radius:8px;font-size:var(--fs,2rem);line-height:1.45;overflow-wrap:anywhere}
+.board div:nth-child(odd){background:#ffffff1a}
+.board b{color:#ffcb52}
+#tvMeter{position:absolute;left:12vw;right:12vw;bottom:8vh;z-index:4;height:2.6vh;min-height:16px;border-radius:99px;background:#0b1638cc;border:2px solid #ffffff66;overflow:hidden}
+#tvMeter i{position:absolute;inset:0;background:linear-gradient(90deg,#4cc9f0,#ffcb52 60%,#ff5d73);transform-origin:0 0;transform:scaleX(0);transition:transform .5s cubic-bezier(.3,1.4,.5,1)}
+#tvMeter span{position:absolute;inset:0;display:grid;place-items:center;font:600 clamp(11px,1.8vh,20px)/1 Sarabun,sans-serif;text-shadow:0 1px 3px #000}
+#tvShot{position:absolute;inset:0;z-index:6;display:grid;place-items:center;pointer-events:none;font:500 55vh/1 Mitr,sans-serif;text-shadow:0 3vh 0 #a81d38}
+#tvShot b{animation:snap 1s ease-out both;font-weight:500}
+@keyframes snap{from{transform:scale(1.8);opacity:0}30%{opacity:1;transform:scale(1)}85%{opacity:1}to{opacity:0}}
+#tvShot.white{background:#fff;animation:fade 1s .12s ease-out both}
+@keyframes fade{to{opacity:0}}
+.bar{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;align-items:center}
+.bar button,.bar input{width:auto;margin:0;font-size:15px;padding:8px 14px}
+.bar button{background:#ffffff26;box-shadow:none}
+.bar button.main{background:#ffcb52;color:#1b2550;font-size:17px;padding:10px 22px}
+.bar button.on{outline:2px solid #ffcb52}
+#tvBar{position:absolute;left:0;right:0;bottom:0;z-index:8;padding:12px;background:#0b1638f2;display:grid;gap:8px;transition:transform .35s,visibility .35s}
+#tv.quiet{cursor:none}
+#tv.quiet #tvBar{transform:translateY(100%);visibility:hidden}
+body.tvon #music{display:none}
+body.tvon{overflow:hidden}
+body.tvon::after,body.tvon .star{display:none}
+#tvPick{position:absolute;inset:0;z-index:7;background:#0b1638f5;padding:4vh 5vw 150px;overflow:auto}
+#tvPick .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:2vh}
+#tvPick .grid button{margin:0;background:#ffffff1f;box-shadow:none;overflow-wrap:anywhere}
+#tvPick .grid button.did{background:#2c7a4b}
+@media(max-width:700px){.home{grid-template-columns:1fr;text-align:center;gap:2vh;justify-items:center}.qr svg{width:22vh}.board{columns:1;overflow:auto}.pair{grid-template-columns:1fr}#tvMain,#tv.shut #tvMain{inset:11vh 6vw 16vh}#tv:not(.shut) .cur{transform:scaleX(.06)}.clock{justify-content:center}}
+/* ---- รีโมตในหน้าผู้ดูแล ---- */
+#remote .bar{margin-top:10px}
+#remote .bar button{background:var(--ink)}
+#remote .bar button.main{background:var(--gold);width:100%;font-size:19px;padding:16px}
+#remote .bar input{width:100%}
+#rcNow{background:#fdf0c8;border-radius:12px;padding:10px 14px;margin:6px 0 0;font-weight:600;white-space:pre-line}
+/* ---- มือถือตอนเฉลย ---- */
+#live{position:fixed;inset:0;z-index:7;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:64px 20px 28px;text-align:center;color:#fff;background:radial-gradient(circle at 50% 38%,var(--a,#3552a8),var(--b,#101f4a) 75%);transition:background .5s}
+#live::before{content:"";position:fixed;inset:-60vmax;z-index:-1;opacity:0;background:repeating-conic-gradient(#fff3 0 12deg,transparent 12deg 24deg)}
+#live.hot::before{opacity:1;animation:rays 16s linear infinite}
+@keyframes rays{to{transform:rotate(1turn)}}
+#live.alarm{animation:alarm 1.1s ease-in-out infinite alternate}
+@keyframes alarm{to{box-shadow:inset 0 0 90px 24px #ffcb52}}
+#live.beat #lvBig{animation:beat 1s ease-in-out infinite}
+@keyframes beat{15%,45%{transform:scale(1.09)}30%{transform:scale(1)}}
+#lvTop{font-weight:600;font-size:1.1rem;margin:0}
+#lvBig{font:500 2.6rem/1.45 Mitr,sans-serif;color:#ffcb52;text-shadow:0 3px 0 #0005;overflow-wrap:anywhere;max-width:100%}
+#lvSub{margin:0;font-size:1.15rem;white-space:pre-line}
+#live .box{margin:44px auto 10px;transition:margin .4s}#live .box.lift{margin-top:96px}
+#live>#lvX{position:absolute;top:22px;right:14px;width:auto;margin:0;padding:6px 16px;background:#0004;box-shadow:none}
+#lvGo{max-width:340px;background:#ffcb52;color:#1b2550;font-size:1.3rem;box-shadow:0 5px 0 #b57a10}
+#lvReact{display:flex;gap:10px;margin-top:8px}
+#lvReact button{width:66px;height:66px;margin:0;padding:0;font-size:32px;line-height:1;border-radius:50%;background:#ffffff2e;box-shadow:none}
+#lvWho{width:100%;max-width:340px}
+#lvWho small{color:#fff}
+@media(prefers-reduced-motion:reduce){#tv *,#live,#live *{animation:none!important}}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -358,7 +584,11 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 <label>วันและเวลาแลกของขวัญ<input id="date" type="datetime-local"></label>
 <button id="bSet">บันทึกงบและวัน</button>
 </section>
-<section><button id="bTv">เปิดโหมดจอ TV</button></section>
+<section id="remote"><h2>จอ TV หน้าห้อง</h2>
+<button id="bTv">เปิดโหมดจอ TV บนเครื่องนี้</button>
+<small>เปิดจอบนคอมหนึ่งเครื่อง แล้วใช้มือถือผู้ดูแลเป็นรีโมตคุมจากปุ่มด้านล่างได้</small>
+<p id="rcNow"></p><div class="bar" id="rcDo"></div><div class="bar" id="rcNav"></div>
+</section>
 <section><h2>เฉลยบัดดี้</h2>
 <button id="bReveal">เปิดเฉลยให้ทุกคนเห็น</button>
 <button id="bHide">ปิดเฉลย</button>
@@ -373,11 +603,22 @@ h2{background:linear-gradient(90deg,var(--ink) 40%,#d62f4b 50%,var(--ink) 60%) 0
 <section><h2>จัดการรายชื่อ</h2><ul id="alist"></ul></section>
 </div>
 </div>
-</main><div id="tv" hidden>
-<nav><button data-s="home">ต้อนรับ</button><button data-s="lucky">สุ่มรางวัล</button><button data-s="answer">เฉลย</button><button data-s="win">ผู้โชคดี</button><button id="tvExit">ออก</button></nav>
-<h2 id="tvTitle"></h2><div id="tvBig"></div><p id="tvSub"></p>
-<input id="tvPrize" maxlength="60" placeholder="ชื่อรางวัล" hidden>
-<button id="tvGo" hidden></button>
+</main><canvas id="fx" aria-hidden="true"></canvas>
+<div id="live" hidden>
+<button id="lvX">ปิด</button>
+<p id="lvTop"></p><div class="box" id="lvBox" aria-hidden="true"><i></i><i></i><u></u></div>
+<div id="lvBig" role="status"></div><p id="lvSub"></p>
+<button id="lvGo" hidden>กำลังไป</button>
+<div id="lvReact"><button aria-label="ปรบมือ">👏</button><button aria-label="ส่งหัวใจ">❤️</button><button aria-label="ฉลอง">🎉</button><button aria-label="หัวเราะ">😂</button></div>
+<label id="lvWho"><small>เลือกชื่อของคุณ แล้วจอนี้จะเรียกตอนถึงคิว</small><select id="lvName"></select></label>
+</div>
+<div id="tv" hidden>
+<div class="beam"></div><div class="beam"></div><div class="cur l"></div><div class="cur r"></div><div class="valance"></div>
+<div id="tvMain"></div>
+<div id="tvMeter" hidden><i></i><span></span></div>
+<div id="tvShot" hidden></div>
+<div id="tvPick" hidden></div>
+<div id="tvBar"><div class="bar" id="tvDo"></div><div class="bar" id="tvNav"></div></div>
 </div>
 <button id="music">เปิดเพลง</button>
 <div id="toast" role="status"></div><script>
@@ -463,15 +704,7 @@ function beep(f,at,len){
 }
 function party(){
   [523,659,784,1047].forEach(function(f,i){beep(f,i*.12,.5)});
-  for(var i=0;i<100;i++){
-    var b=document.createElement('i');b.className='bit';
-    b.style.left=Math.random()*100+'vw';
-    b.style.background=['#ffcb52','#d62f4b','#4cc9f0','#80ed99','#ff7ab6'][i%5];
-    b.style.setProperty('--x',(Math.random()*160-80)+'px');
-    b.style.animationDuration=(2+Math.random()*2)+'s';
-    document.body.append(b);
-    setTimeout(function(x){x.remove()},4500,b);
-  }
+  pop(110,innerWidth/2,innerHeight*.6);
 }
 function me(extra){
   run(async function(){
@@ -479,7 +712,7 @@ function me(extra){
     if(!d.id)throw Error('เลือกชื่อก่อน');
     Object.assign(d,extra);
     var r=await call('me',d);
-    $('login').hidden=true;$('gift').hidden=false;
+    $('login').hidden=true;$('gift').hidden=false;iAm(r.name);
     if(!extra){taps=0;$('open').classList.remove('lift','shake');$('open').removeAttribute('data-n');$('inside').hidden=true;$('open').hidden=false;$('tap').textContent='แตะกล่อง 3 ครั้งเพื่อเปิด'}
     draw('c1',r.toBuddy,1);draw('c2',r.toSanta,0);
     $('hello').textContent=r.name+' คุณต้องให้ของขวัญ';
@@ -496,7 +729,8 @@ $('bLogin').onclick=function(){
   run(async function(){
     if(!$('key').value)throw Error('ใส่รหัสผู้ดูแลก่อน');
     await call('admin/check',{key:$('key').value});
-    $('gate').hidden=true;$('panel').hidden=false;
+    $('gate').hidden=true;$('panel').hidden=false;$('live').hidden=true;hostFx(document.body);dry();
+    await act('');
   });
 };
 $('key').onkeydown=function(e){if(e.key==='Enter')$('bLogin').click()};
@@ -523,76 +757,397 @@ $('bPrize').onclick=function(){
   }).finally(function(){btn.disabled=false});
 };
 $('bClear').onclick=function(){if(confirm('ล้างรายชื่อผู้ได้รางวัลทั้งหมดไหม')){$('lucky').hidden=true;admin('clearprize')}};
-var order=null,current=null,scene='home',busy=false,last=null;
-function paint(){
-  if(busy||$('tv').hidden||!last)return;
-  var t=$('tvTitle'),b=$('tvBig'),p=$('tvSub');
-  $('tvPrize').hidden=scene!=='lucky';
-  $('tvGo').hidden=scene!=='lucky'&&scene!=='answer';
-  $('tvGo').textContent=scene==='lucky'?'สุ่มผู้โชคดี':(current?'เฉลยคนให้':'คนต่อไป');
-  if(scene==='home'){
-    t.textContent='จับบัดดี้ปีใหม่ ม.5/6';
-    b.textContent=last.people.length+' คน';
-    var left=Math.max(0,Math.floor((when-Date.now())/1000));
-    p.textContent='เข้าร่วมที่ '+location.host+(when?'\nแลกของขวัญในอีก '+Math.floor(left/86400)+' วัน '+Math.floor(left/3600%24)+' ชั่วโมง '+Math.floor(left/60%60)+' นาที '+(left%60)+' วินาที':'');
-  }else if(scene==='win'){
-    t.textContent='ผู้โชคดี';b.textContent='';
-    p.textContent=last.winners.map(function(w){return w.name+' ได้ '+w.prize}).join('\n')||'ยังไม่มีผู้ได้รางวัล';
+// ---- เอฟเฟกต์บนผืนผ้าใบเดียว ใช้ทั้งจอ TV และมือถือ ----
+var calm=matchMedia('(prefers-reduced-motion:reduce)').matches,bits=[],raining=[],drawing=false;
+var HUES=['#ffcb52','#ff5d73','#4cc9f0','#80ed99','#ff9ad0','#ffffff'];
+var REACT=['👏','❤️','🎉','😂'];
+function pickOne(a){return a[Math.floor(Math.random()*a.length)]}
+function bit(kind,x,y,o){
+  if(calm||bits.length>700)return;
+  var up=kind==='heart'||kind==='balloon'||kind==='emoji',W=innerWidth,H=innerHeight,k=Math.max(1,Math.min(W,H)/520);
+  var b={kind:kind,x:x===undefined?Math.random()*W:x,y:y===undefined?(up?H+40:-40):y,k:k,
+    vx:(Math.random()-.5)*60*k,vy:(up?-1:1)*(90+Math.random()*130)*k,g:0,a:Math.random()*6,va:(Math.random()-.5)*(up?.6:5),
+    s:(kind==='confetti'||kind==='snow'?5+Math.random()*5:13+Math.random()*12)*k,c:pickOne(HUES),life:9,t:0,w:Math.random()*6};
+  if(up)b.a=0;
+  bits.push(Object.assign(b,o));
+  if(!drawing){drawing=true;clockAt=performance.now();requestAnimationFrame(frame)}
+}
+var clockAt=0;
+function frame(now){
+  var c=$('fx'),g=c.getContext('2d'),W=innerWidth,H=innerHeight,r=Math.min(devicePixelRatio||1,1.5),dt=Math.min(.05,(now-clockAt)/1000);clockAt=now;
+  if(c.width!==Math.round(W*r)||c.height!==Math.round(H*r)){c.width=Math.round(W*r);c.height=Math.round(H*r)}
+  g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,W,H);
+  bits=bits.filter(function(b){
+    b.t+=dt;b.vy+=b.g*dt;b.x+=(b.vx+Math.sin(b.t*2+b.w)*24*b.k)*dt;b.y+=b.vy*dt;b.a+=b.va*dt;
+    if(b.kind==='rocket'){
+      if(b.t<b.life){bit('ember',b.x,b.y,{vx:0,vy:40,life:.4,s:2.5*b.k,c:'#ffe9ad'})}
+      else{for(var i=0;i<46;i++){var a=i/46*6.283,v=(150+Math.random()*190)*b.k;bit('ember',b.x,b.y,{vx:Math.cos(a)*v,vy:Math.sin(a)*v,g:190*b.k,life:1.1+Math.random()*.6,s:3.4*b.k,c:Math.random()<.3?'#fff':b.c})}return false}
+    }
+    if(b.t>b.life||b.y>H+80||b.y<-160)return false;
+    g.save();g.translate(b.x,b.y);g.rotate(b.a);g.globalAlpha=Math.min(1,(b.life-b.t)*1.6);shape(g,b);g.restore();return true;
+  });
+  if(bits.length||raining.length)requestAnimationFrame(frame);else{drawing=false;g.clearRect(0,0,W,H)}
+}
+function shape(g,b){
+  var s=b.s;g.fillStyle=b.c;g.beginPath();
+  if(b.kind==='confetti'){g.scale(1,Math.cos(b.t*7+b.w));g.fillRect(-s/2,-s,s,s*2)}
+  else if(b.kind==='snow'){g.fillStyle='#fff';g.arc(0,0,s*.6,0,7);g.fill()}
+  else if(b.kind==='heart'){g.moveTo(0,s*.8);g.bezierCurveTo(-s*1.6,-s*.3,-s*.7,-s*1.3,0,-s*.45);g.bezierCurveTo(s*.7,-s*1.3,s*1.6,-s*.3,0,s*.8);g.fill()}
+  else if(b.kind==='star'){for(var i=0;i<10;i++){var r=i%2?s*.45:s,a=i*Math.PI/5;g.lineTo(Math.sin(a)*r,-Math.cos(a)*r)}g.closePath();g.fillStyle='#ffcb52';g.fill()}
+  else if(b.kind==='gift'){g.fillRect(-s,-s*.7,s*2,s*1.6);g.fillStyle=b.c==='#ffcb52'?'#d62f4b':'#ffcb52';g.fillRect(-s*.2,-s*.7,s*.4,s*1.6);g.fillRect(-s*1.1,-s*.8,s*2.2,s*.35);g.beginPath();g.ellipse(-s*.4,-s*1.1,s*.42,s*.24,.5,0,7);g.ellipse(s*.4,-s*1.1,s*.42,s*.24,-.5,0,7);g.fill()}
+  else if(b.kind==='balloon'){g.ellipse(0,0,s*1.1,s*1.4,0,0,7);g.fill();g.fillStyle='#fff7';g.beginPath();g.ellipse(-s*.4,-s*.5,s*.18,s*.36,.5,0,7);g.fill();g.strokeStyle='#fff9';g.lineWidth=1.5;g.beginPath();g.moveTo(0,s*1.4);g.quadraticCurveTo(s*.5,s*2.2,0,s*3);g.stroke()}
+  else if(b.kind==='emoji'){g.font=s*2.2+'px sans-serif';g.textAlign='center';g.fillStyle='#fff';g.fillText(b.c,0,0)}
+  else{g.arc(0,0,s,0,7);g.fill()}
+}
+function one(kind){
+  if(kind!=='firework')return bit(kind);
+  var life=.7+Math.random()*.5;bit('rocket',innerWidth*(.12+Math.random()*.76),innerHeight,{vx:0,vy:-innerHeight*(.5+Math.random()*.25)/life,life:life,s:3.5*Math.max(1,innerHeight/620)});
+}
+function rain(kind,n,ms){
+  if(calm)return;
+  var i=0,t=setInterval(function(){one(kind);if(++i>=n){clearInterval(t);raining=raining.filter(function(x){return x!==t})}},ms/n);raining.push(t);
+}
+function dry(){raining.forEach(clearInterval);raining=[];bits.forEach(function(b){if(b.kind!=='emoji')b.life=Math.min(b.life,b.t+.6)})}
+// ให้ของที่โปรยอยู่หลังตัวอักษร ไม่บังชื่อ
+function hostFx(h){if($('fx').parentNode!==h)h.prepend($('fx'))}
+function pop(n,x,y){for(var i=0;i<n;i++)bit(i%6?'confetti':'star',x,y,{vx:(Math.random()-.5)*innerWidth*1.1,vy:-innerHeight*(.35+Math.random()*.75),g:innerHeight*.95,life:4,s:(5+Math.random()*7)*Math.max(1,Math.min(innerWidth,innerHeight)/520)})}
+// ---- เสียง ----
+function noise(at,len,freq,vol,q){
+  if(!sound)return;
+  try{
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    var n=Math.floor(audio.sampleRate*len),b=audio.createBuffer(1,n,audio.sampleRate),d=b.getChannelData(0);
+    for(var i=0;i<n;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/n,2);
+    var s=audio.createBufferSource(),f=audio.createBiquadFilter(),g=audio.createGain();
+    s.buffer=b;f.type=q||'bandpass';f.frequency.value=freq;g.gain.value=vol;
+    s.connect(f);f.connect(g);g.connect(audio.destination);s.start(audio.currentTime+at);
+  }catch(e){}
+}
+function crash(){noise(0,1.8,5000,.5,'highpass');noise(0,.35,120,1.2,'lowpass');[523,659,784,1047,1319].forEach(function(f,i){beep(f,i*.09,.9)})}
+function chime(){[784,988,1175].forEach(function(f,i){beep(f,i*.16,.7)})}
+function clap(){for(var i=0;i<7;i++)noise(i*.05+Math.random()*.04,.09,1300+Math.random()*900,.5)}
+function duck(v){if(musicGain)musicGain.gain.setTargetAtTime(musicOn?v:0,audio.currentTime,.15)}
+var voiceOn=true;
+function say(text){
+  var s=window.speechSynthesis;if(!voiceOn||!s)return;
+  var th=s.getVoices().find(function(v){return /^th/i.test(v.lang)});if(!th)return;
+  s.cancel();var u=new SpeechSynthesisUtterance(text);u.voice=th;u.lang=th.lang;u.rate=.92;
+  u.onstart=function(){duck(.05)};u.onend=u.onerror=function(){duck(.25)};
+  setTimeout(function(){s.speak(u)},900);
+}
+if(window.speechSynthesis)speechSynthesis.getVoices();
+function buzz(p){if(navigator.vibrate)try{navigator.vibrate(p)}catch(e){}}
+var awake=null;
+function stayAwake(){if(navigator.wakeLock&&!awake&&!document.hidden)navigator.wakeLock.request('screen').then(function(w){awake=w;w.onrelease=function(){awake=null}}).catch(function(){})}
+// ---- QR ของหน้าเว็บนี้ (แบบไบต์ รุ่น 1-5 ระดับ L) ----
+function qr(text){
+  var data=new TextEncoder().encode(text),v=[17,32,53,78,106].findIndex(function(n){return data.length<=n})+1;if(!v)return null;
+  var cap=[19,34,55,80,108][v-1],ec=[7,10,15,20,26][v-1],size=17+4*v,bin='0100'+data.length.toString(2).padStart(8,'0');
+  data.forEach(function(b){bin+=b.toString(2).padStart(8,'0')});bin+='0000';while(bin.length%8)bin+='0';
+  var w=bin.match(/.{8}/g).map(function(x){return parseInt(x,2)}).slice(0,cap);for(var p=0;w.length<cap;p++)w.push(p%2?17:236);
+  var ex=[1],lg=[],i,j,x,y;for(i=1;i<256;i++){x=ex[i-1]*2;ex[i]=x>255?x^285:x}for(i=0;i<255;i++)lg[ex[i]]=i;
+  function mul(a,b){return a&&b?ex[(lg[a]+lg[b])%255]:0}
+  var gen=[1];for(i=0;i<ec;i++){var ng=gen.concat(0);for(j=0;j<gen.length;j++)ng[j+1]^=mul(gen[j],ex[i]);gen=ng}
+  var rem=w.concat(Array(ec).fill(0));for(i=0;i<cap;i++){var f=rem[i];if(f)for(j=0;j<gen.length;j++)rem[i+j]^=mul(gen[j],f)}
+  var all=w.concat(rem.slice(cap)),m=[],fix=[];for(y=0;y<size;y++){m.push(Array(size).fill(0));fix.push(Array(size).fill(0))}
+  function put(x,y,d){if(x>=0&&y>=0&&x<size&&y<size){m[y][x]=d?1:0;fix[y][x]=1}}
+  for(i=0;i<size;i++){put(6,i,i%2===0);put(i,6,i%2===0)}
+  [[3,3],[size-4,3],[3,size-4]].forEach(function(c){for(var dy=-4;dy<5;dy++)for(var dx=-4;dx<5;dx++){var r=Math.max(Math.abs(dx),Math.abs(dy));put(c[0]+dx,c[1]+dy,r!==2&&r!==4)}});
+  if(v>1){var a=4*v+10;for(y=-2;y<3;y++)for(x=-2;x<3;x++)put(a+x,a+y,Math.max(Math.abs(x),Math.abs(y))!==1)}
+  var F=0x77c4;function fb(i){return F>>i&1}
+  for(i=0;i<6;i++)put(8,i,fb(i));put(8,7,fb(6));put(8,8,fb(7));put(7,8,fb(8));for(i=9;i<15;i++)put(14-i,8,fb(i));
+  for(i=0;i<8;i++)put(size-1-i,8,fb(i));for(i=8;i<15;i++)put(8,size-15+i,fb(i));put(8,size-8,1);
+  var k=0;for(var right=size-1;right>0;right-=2){if(right===6)right=5;for(i=0;i<size;i++)for(j=0;j<2;j++){x=right-j;y=((right+1)&2)===0?size-1-i:i;if(!fix[y][x]){var d=k<all.length*8?all[k>>3]>>(7-(k&7))&1:0;m[y][x]=d^((x+y)%2===0?1:0);k++}}}
+  var path='';m.forEach(function(r,y){r.forEach(function(d,x){if(d)path+='M'+x+' '+y+'h1v1h-1z'})});
+  var NS='http://www.w3.org/2000/svg',svg=document.createElementNS(NS,'svg'),e=document.createElementNS(NS,'path');
+  svg.setAttribute('viewBox','-2 -2 '+(size+4)+' '+(size+4));svg.setAttribute('shape-rendering','crispEdges');svg.setAttribute('role','img');svg.setAttribute('aria-label','QR ไปที่ '+text);e.setAttribute('d',path);e.setAttribute('fill','#101f4a');svg.append(e);return svg;
+}
+// ---- รับสถานะเวทีสด ๆ ----
+var stage={v:0,phase:'idle',scene:'home'},queue=[],cheers=null,power=0,last=null,line=null;
+var myName='';try{myName=localStorage.getItem('me')||''}catch(e){}
+function iAm(n){if(n!==myName&&!$('pin').value)real='';myName=n;try{localStorage.setItem('me',n)}catch(e){}}
+function tvOn(){return !$('tv').hidden}
+function nap(ms){return new Promise(function(ok){setTimeout(ok,ms)})}
+function relisten(){if(line)line.abort()}
+async function listen(){
+  for(;;){
+    if(document.hidden){await nap(700);continue}
+    var c=line=new AbortController();
+    try{
+      var r=await fetch('/api/live?v='+stage.v+(tvOn()?'&tv='+(cheers?cheers.join('.'):'x'):''),{signal:c.signal,cache:'no-store'}),j=await r.json();
+      if(!j.stage)throw Error();
+      if(j.cheers&&tvOn())cheer(j.cheers);
+      if(!take(j.stage)&&j.stage.v!==stage.v)await nap(600);
+    }catch(e){await nap(c.signal.aborted?50:4000)}
   }
 }
-function show(n){
-  if(busy)return;
-  scene=n;$('tvTitle').textContent=n==='lucky'?'สุ่มแจกรางวัล':'เฉลยบัดดี้';order=null;current=null;
-  $('tvBig').textContent='พร้อมไหม';$('tvSub').textContent='';paint();
+document.addEventListener('visibilitychange',function(){if(!document.hidden){relisten();if(tvOn())stayAwake()}});
+function take(s,q){
+  if(q)queue=q;
+  if(s.v===stage.v||(s.v&&s.v<stage.v))return false;
+  var old=stage;stage=s;
+  if(!q&&!$('panel').hidden)act('').catch(function(){});
+  controls();
+  if(tvOn())tvScene(old);else phone(old);
+  return true;
 }
-function spinTo(text){
-  var names=last.people.map(function(x){return x.name});busy=true;
-  return new Promise(function(done){
-    (function step(n){
-      if(n>=24){$('tvBig').textContent=text;busy=false;party();return done()}
-      $('tvBig').textContent=names[Math.floor(Math.random()*names.length)];beep(500+n*20,0,.06);
-      setTimeout(step,50+n*n*.6,n+1);
-    })(0);
+async function act(name,more){
+  var r=await call('admin/stage',Object.assign({key:$('key').value,act:name,v:stage.v},more));
+  if(!take(r.stage,r.queue)){queue=r.queue;controls()}
+}
+// ---- ปุ่มคุมเวที: ชุดเดียวกันบนจอ TV และในรีโมต ----
+function moves(){
+  var p=stage.phase,left=queue.filter(function(x){return !x.done}).length,did=queue.length-left;
+  if(p==='ask')return[['เปิดม่านเฉลยคนให้','drum'],['คำใบ้ (H)','hint'],['ข้ามไปก่อน (S)','skip']];
+  if(p==='call')return[['มอบของขวัญแล้ว','done'],['เรียกอีกครั้ง (R)','call'],['ถ่ายรูป 3 2 1 (P)','photo'],['ยังไม่มา ข้ามก่อน (S)','skip']];
+  if(p==='done')return[[left?'คู่ต่อไป':'จบการเฉลย','next'],['ถ่ายรูป 3 2 1 (P)','photo']];
+  if(p==='prize')return[['สุ่มรางวัลต่อไป','scene',{scene:'lucky'}],['เรียกอีกครั้ง (R)','call'],['ถ่ายรูป 3 2 1 (P)','photo']];
+  if(p==='end')return[['เปิดเฉลยบนมือถือทุกคน','reveal'],['ถ่ายรูป 3 2 1 (P)','photo']];
+  if(p==='all')return[['กลับหน้าต้อนรับ','scene',{scene:'home'}]];
+  if(p==='idle'&&stage.scene==='lucky')return[['สุ่มผู้โชคดี','prize']];
+  if(p==='idle'&&stage.scene==='answer')return[[did?(left?'เฉลยต่อ เหลือ '+left+' คู่':'จบการเฉลย'):'เริ่มเฉลยคู่แรก','next']].concat(did?[['เริ่มใหม่ทั้งหมด','restart']]:[]);
+  return [];
+}
+var acting=false;
+function doMove(m,prize){
+  if(acting)return;acting=true;
+  document.querySelectorAll('.bar button').forEach(function(b){b.disabled=true});
+  run(async function(){
+    if(!$('key').value)throw Error('ใส่รหัสผู้ดูแลก่อน');
+    $('tvPick').hidden=true;
+    if(m[1]==='prize'){await call('admin/prize',{key:$('key').value,prize:prize});await act('')}
+    else if(m[1]==='reveal'){await call('admin/reveal',{key:$('key').value,on:true});await load();await act('')}
+    else await act(m[1],m[2]);
+  }).finally(function(){acting=false;document.querySelectorAll('.bar button').forEach(function(b){b.disabled=false})});
+}
+function controls(){
+  [['tvDo',tvOn()],['rcDo',!$('panel').hidden]].forEach(function(x){
+    var box=$(x[0]);if(!x[1])return;
+    var typed=box.querySelector('input'),keep=typed?typed.value:'',list=moves();box.replaceChildren();
+    list.forEach(function(m,i){
+      var b=el('button',x[0]==='rcDo'?m[0].replace(/ \([A-Z]\)$/,''):m[0]),inp=null;
+      if(m[1]==='prize'){inp=el('input','');inp.maxLength=60;inp.placeholder='ชื่อรางวัล';inp.value=keep;inp.setAttribute('aria-label','ชื่อรางวัล');inp.onkeydown=function(e){if(e.key==='Enter')b.click()};box.append(inp)}
+      if(!i)b.className='main';b.onclick=function(){doMove(m,inp&&inp.value)};box.append(b);
+    });
+  });
+  document.querySelectorAll('[data-scene]').forEach(function(b){b.classList.toggle('on',stage.phase==='idle'&&stage.scene===b.dataset.scene)});
+  var s=stage,t={ask:'ของขวัญของ '+s.receiver+'\nรอเปิดม่าน',drum:'กำลังลุ้น…',spin:'กำลังสุ่ม…',call:s.giver+' มอบให้ '+s.receiver,done:'มอบแล้ว: '+s.receiver,prize:s.winner+' ได้ '+s.prize,end:'เฉลยครบทุกคู่แล้ว',all:'เปิดเฉลยบนมือถือทุกคนแล้ว'}[s.phase]||{home:'หน้าต้อนรับ',lucky:'สุ่มแจกรางวัล',answer:'พร้อมเฉลย',win:'รายชื่อผู้โชคดี'}[s.scene];
+  $('rcNow').textContent='บนจอตอนนี้: '+t;
+}
+function sceneButtons(box){
+  [['home','ต้อนรับ'],['lucky','สุ่มรางวัล'],['answer','เฉลย'],['win','ผู้โชคดี']].forEach(function(x){
+    var b=el('button',x[1]);b.dataset.scene=x[0];b.onclick=function(){doMove(['','scene',{scene:x[0]}])};box.append(b);
   });
 }
+// ---- ฉากบนจอ TV ----
+var rolling=0,homeSeen=null,shotTimer=0;
+function div(cls,text){var e=el('div',text||'');e.className=cls;return e}
+function giftBox(mark){var b=div('box');b.append(el('i',''),el('i',''),el('u',mark||''));return b}
+function fit(e,vh){
+  var s=innerHeight*vh/100,min=s*.42;e.style.whiteSpace='nowrap';e.style.fontSize=s+'px';
+  while(e.scrollWidth>e.clientWidth+1&&s>min){s*=.94;e.style.fontSize=s+'px'}
+  if(e.scrollWidth>e.clientWidth+1)e.style.whiteSpace='normal';
+}
+function put(list){$('tvMain').replaceChildren.apply($('tvMain'),list)}
+function tvScene(old){
+  var s=stage,p=s.phase,k=p==='idle'?s.scene:p,fresh=!old||old.phase!==p||old.rid!==s.rid||old.again!==s.again||p==='idle'||p==='all';
+  if(s.photo&&old&&old.v)return shoot();
+  if(!fresh&&p!=='ask')return;
+  clearInterval(rolling);dry();
+  $('tv').classList.toggle('shut',k==='ask'||k==='drum'||k==='answer'||k==='spin');
+  $('tvMeter').hidden=!(k==='call'||k==='done'||k==='prize'||k==='end'||k==='all');
+  if(k==='ask'||k==='spin'||k==='all')power=0;meter();
+  if(k==='home'){homeSeen=null;home()}
+  else if(k==='lucky'){
+    put([div('tag','สุ่มแจกรางวัล'),giftBox('?'),div('t1','ใครจะเป็นผู้โชคดี'),div('t2 dim','พิมพ์ชื่อรางวัลด้านล่าง แล้วกดสุ่ม')]);
+  }else if(k==='answer'){
+    var left=queue.filter(function(x){return !x.done}).length;
+    put([div('tag','เฉลยบัดดี้'),giftBox('?'),div('t1','ใครเป็นคนให้ของขวัญใคร'),div('t2 dim',queue.length?(left?'เหลืออีก '+left+' จาก '+queue.length+' คู่':'เฉลยครบทุกคู่แล้ว'):'')]);
+  }else if(k==='win')winners();
+  else if(k==='ask'){
+    var n=div('name'+(fresh?' in':''),s.receiver);
+    put([div('tag','คู่ที่ '+s.n+' จาก '+s.total),div('t1','ของขวัญชิ้นนี้เป็นของ'),n,giftBox('?'),s.hint?div('t2 hintline','คำใบ้คนให้: '+s.hint):div('t2 dim','ใครกันนะ เป็นคนให้')]);fit(n,17);
+    if(fresh){chime();say('ของขวัญชิ้นต่อไป เป็นของ '+s.receiver+' เชิญออกมาหน้าห้อง')}else beep(880,0,.4);
+  }else if(k==='drum'||k==='spin'){
+    var r=div('name roll',''),g=giftBox('?'),names=(last?last.people:[]).map(function(x){return x.name}),i=0,t0=Date.now();g.classList.add('quake');
+    put([div('t1',k==='drum'?'คนที่ให้ของขวัญ '+s.receiver+' คือ':'ผู้โชคดีที่ได้รับ '+s.prize+' คือ'),r,g]);duck(.06);
+    rolling=setInterval(function(){
+      var q=Math.min(1,(Date.now()-t0)/5000);noise(0,.09,170,.35+q*.6,'lowpass');
+      if(i++%2===0&&names.length){r.textContent=pickOne(names);fit(r,17)}
+      if(i%8===0)beep(300+q*500,0,.08);
+    },85);
+  }else if(k==='call'){
+    var who=div('name in',s.giver),to=div('t1','มามอบของขวัญให้ '+s.receiver+' ที่หน้าห้อง');
+    put([div('tag','ขอเชิญ'),who,to,giftBox(),div('t2 walk')]);fit(who,19);duck(.25);
+    if(s.again)chime();else{crash();setTimeout(function(){pop(120,innerWidth/2,innerHeight*.55);rain('confetti',130,3500)},500)}
+    say('ขอเชิญ '+s.giver+' มามอบของขวัญให้ '+s.receiver+' ที่หน้าห้อง');
+  }else if(k==='prize'){
+    var w=div('name in',s.winner);
+    put([div('tag','ผู้โชคดี'),w,div('t1','ได้รับ '+s.prize),giftBox(),div('t2','เชิญรับรางวัลที่หน้าห้อง')]);fit(w,19);duck(.25);
+    if(s.again)chime();else{crash();rain('firework',12,5000);rain('star',50,4000)}
+    say('ขอเชิญ '+s.winner+' มารับรางวัล '+s.prize+' ที่หน้าห้อง');load().catch(function(){});
+  }else if(k==='done'){
+    var a=div('name',s.giver),b=div('name',s.receiver),pr=div('pair');pr.append(a,giftBox(),b);
+    put([div('tag','ส่งมอบความสุขแล้ว'),pr,div('t2 dim','คู่ที่ '+s.n+' จาก '+s.total)]);fit(a,13);fit(b,13);
+    clap();setTimeout(clap,350);setTimeout(clap,700);[659,784,988,1319].forEach(function(f,i){beep(f,.2+i*.13,.6)});rain('heart',70,4000);setTimeout(function(){pop(80,innerWidth*.7,innerHeight*.6)},900);
+  }else if(k==='end'){
+    put([div('tag','ครบทุกคู่แล้ว'),div('big','สวัสดีปีใหม่'),div('t1','ขอบคุณบัดดี้ทุกคน'),giftBox()]);
+    crash();rain('firework',40,18000);rain('balloon',50,16000);
+  }else if(k==='all'){
+    put([div('tag','เฉลย: ใครให้ใคร')]);crash();rain('firework',24,12000);load().then(function(){if(stage===s)pairsBoard()}).catch(function(){});
+  }
+}
+function board(items){
+  var b=div('board'+(items.length<9?' few':'')),n=items.length<9?items.length:Math.ceil(items.length/3);
+  b.style.setProperty('--fs',Math.max(12,Math.min(innerHeight*.055,innerHeight*.6/n/1.75))+'px');
+  items.forEach(function(x){var d=div('');d.append(el('b',x[0]),x[1]+x[2]);b.append(d)});return b;
+}
+function pairsBoard(){put([div('tag','เฉลย: ใครให้ใคร'),board(last.answers.map(function(a){return[a.giver,' ให้ ',a.receiver]}))])}
+function winners(){put([div('tag','ผู้โชคดี'),last&&last.winners.length?board(last.winners.map(function(w){return[w.name,' ได้ ',w.prize]})):div('t1','ยังไม่มีผู้ได้รางวัล')])}
+function home(){
+  if(!last)return;
+  var first=!homeSeen,h=div('home'),q=div('qr'),r=div(''),code=qr(location.origin+'/'),wall=div('wall'),now={};
+  if(first){
+    if(code){q.append(code);h.append(q)}
+    r.append(div('t2','สแกนหรือเข้า '+location.host),div('big',''),div('clock'));h.append(r);
+    put([div('t1','จับบัดดี้ปีใหม่ ม.5/6'),h,wall]);
+  }
+  var m=$('tvMain'),drawn=last.people.some(function(p){return p.ready}),done=last.people.filter(function(p){return p.opened}).length;
+  m.querySelector('.big').textContent=drawn?'จับแล้ว '+done+'/'+last.people.length:last.people.length+' คน';
+  wall=m.querySelector('.wall');wall.replaceChildren.apply(wall,last.people.map(function(p){
+    var key=p.name+(p.opened?'*':''),s=el('span',p.name),fresh=homeSeen&&!homeSeen[key];now[key]=1;
+    s.className=(p.opened?'on':'')+(fresh?' new':'');if(fresh){beep(988,0,.3);beep(1319,.1,.4);pop(26,innerWidth/2,innerHeight*.75)}return s;
+  }));
+  wall.style.setProperty('--n',Math.min(1,Math.sqrt(30/last.people.length)));homeSeen=now;tvClock();
+}
+function tvClock(){
+  var c=$('tvMain').querySelector('.clock');if(!c||!tvOn())return;
+  var t=Math.floor((when-Date.now())/1000);c.replaceChildren();if(!when)return;
+  if(t<=0)return c.append(div('t1','ถึงเวลาแลกของขวัญแล้ว'));
+  [[t/86400,'วัน'],[t/3600%24,'ชั่วโมง'],[t/60%60,'นาที'],[t%60,'วินาที']].forEach(function(x){var d=el('div',x[1]);d.prepend(el('b',Math.floor(x[0])));c.append(d)});
+}
+function shoot(){
+  var s=$('tvShot');clearTimeout(shotTimer);s.hidden=false;s.className='';quiet(true);
+  (function step(n){
+    if(n){s.replaceChildren(el('b',n));beep(660,0,.18);shotTimer=setTimeout(step,1000,n-1);return}
+    s.replaceChildren();s.className='white';noise(0,.12,3000,.8);noise(.13,.1,1800,.6);
+    shotTimer=setTimeout(function(){s.hidden=true;pop(70,innerWidth/2,innerHeight*.7)},1200);
+  })(3);
+}
+function meter(){$('tvMeter').querySelector('i').style.transform='scaleX('+(power%60)/60+')';$('tvMeter').querySelector('span').textContent='เสียงเชียร์จากมือถือ '+power}
+function cheer(c){
+  var old=cheers;cheers=c;if(!old)return;
+  var before=power;
+  for(var i=0;i<4;i++){
+    var n=Math.max(0,c[i]-old[i]);power+=n;
+    for(var j=0;j<Math.min(n,14);j++)setTimeout(function(e){bit('emoji',undefined,undefined,{c:e,life:5,s:(15+Math.random()*12)*Math.max(1,innerHeight/620),vy:-innerHeight*(.22+Math.random()*.2)})},Math.random()*900,REACT[i]);
+    if(i===0&&n)clap();
+  }
+  if(Math.floor(power/60)>Math.floor(before/60)){rain('firework',5,1500);chime()}
+  meter();
+  if(c[4]>old[4]&&stage.phase==='call'){var w=$('tvMain').querySelector('.walk');if(w){w.textContent=stage.giver+' กำลังเดินมา';beep(988,0,.3);beep(1319,.12,.4)}}
+}
+function pickList(){
+  var box=$('tvPick'),g=div('grid');if(!box.hidden){box.hidden=true;return}
+  queue.forEach(function(x){var b=el('button',x.name+(x.done?' (แล้ว)':''));if(x.done)b.className='did';b.onclick=function(){doMove(['','next',{id:x.id}])};g.append(b)});
+  box.replaceChildren(div('t1',queue.length?'เลือกคนที่จะรับของขวัญเป็นคนต่อไป':'ยังไม่ได้สุ่มจับบัดดี้'),g);box.hidden=false;
+}
+var quietTimer;
+function quiet(now){
+  clearTimeout(quietTimer);var hide=function(){if(tvOn()&&$('tvPick').hidden&&!$('tv').querySelector('input:focus'))$('tv').classList.add('quiet')};
+  if(now)return hide();$('tv').classList.remove('quiet');quietTimer=setTimeout(hide,4500);
+}
+['pointermove','pointerdown'].forEach(function(e){$('tv').addEventListener(e,function(x){if(e==='pointerdown'||x.movementX||x.movementY)quiet()})});
+sceneButtons($('tvNav'));sceneButtons($('rcNav'));
+[['เลือกคน (L)',pickList],['เสียงประกาศ: เปิด',function(){voiceOn=!voiceOn;if(!voiceOn&&window.speechSynthesis)speechSynthesis.cancel();this.textContent='เสียงประกาศ: '+(voiceOn?'เปิด':'ปิด')}],['เปิด/ปิดเพลง',function(){$('music').click()}],['เต็มจอ (F)',fullscreen],['ออก',function(){leaveTv()}]].forEach(function(x){var b=el('button',x[0]);b.onclick=x[1];$('tvNav').append(b)});
+function fullscreen(){var d=document;if(d.fullscreenElement)return d.exitFullscreen();var f=d.documentElement.requestFullscreen;if(f)f.call(d.documentElement).catch(function(){})}
+function leaveTv(){$('tv').hidden=true;hostFx(document.body);document.body.classList.remove('tvon');clearInterval(rolling);dry();cheers=null;relisten();if(document.fullscreenElement)document.exitFullscreen()}
 $('bTv').onclick=function(){
-  if(!$('key').value)return alert('ใส่รหัสผู้ดูแลก่อน');
-  $('tv').hidden=false;show('home');
-  var f=document.documentElement.requestFullscreen;if(f)f.call(document.documentElement).catch(function(){});
-};
-$('tvExit').onclick=function(){$('tv').hidden=true;if(document.fullscreenElement)document.exitFullscreen()};
-document.querySelectorAll('#tv [data-s]').forEach(function(x){x.onclick=function(){show(x.dataset.s);run(load)}});
-$('tvGo').onclick=function(){
-  var btn=this;btn.disabled=true;
   run(async function(){
-    if(scene==='lucky'){
-      var r=await call('admin/prize',{key:$('key').value,prize:$('tvPrize').value});
-      $('tvSub').textContent='';await spinTo(r.winner);$('tvSub').textContent='ได้รับ '+r.prize;await load();
-    }else if(current){
-      $('tvSub').textContent='';await spinTo(current.giver);$('tvSub').textContent='เป็นคนให้ '+current.receiver;current=null;
-    }else{
-      if(!order){
-        if(!confirm('จะเฉลยบนจอ ทำในวันแลกของขวัญเท่านั้น ต่อไหม'))return;
-        // เรียงตามวง: คนที่เพิ่งเฉลยว่าเป็นคนให้ จะเป็นผู้รับคนต่อไป
-        var list=(await call('admin/pairs',{key:$('key').value})).pairs,by={},done={};
-        list.forEach(function(p){by[p.receiver]=p});order=[];
-        list.forEach(function(p){for(var x=p;x&&!done[x.receiver];x=by[x.giver]){done[x.receiver]=1;order.push(x)}});
-      }
-      current=order.shift()||null;
-      $('tvBig').textContent=current?current.receiver:'เฉลยครบแล้ว';
-      $('tvSub').textContent=current?'ใครเป็นคนให้ของขวัญคนนี้':'';
-    }
-    paint();
-  }).finally(function(){btn.disabled=false});
+    if(!$('key').value)throw Error('ใส่รหัสผู้ดูแลก่อน');
+    fullscreen();dry();bits=[];$('live').hidden=true;$('tv').hidden=false;hostFx($('tv'));document.body.classList.add('tvon');cheers=null;stayAwake();
+    await load();await act('');controls();tvScene(null);relisten();quiet();
+  });
 };
-setInterval(paint,1000);
-setInterval(function(){if(!$('tv').hidden&&!busy)run(load)},5000);
+document.addEventListener('keydown',function(e){
+  if(!tvOn()||e.target.tagName==='INPUT'||e.ctrlKey||e.metaKey||e.altKey)return;
+  var k=e.code,m=moves(),find=function(n){return m.find(function(x){return x[1]===n})};
+  if(['Space','Enter','ArrowRight','PageDown'].includes(k)){e.preventDefault();if(!e.repeat&&m[0]&&m[0][1]!=='prize'&&m[0][1]!=='reveal')doMove(m[0]);else if(m[0])quiet();return}
+  var name={KeyH:'hint',KeyS:'skip',KeyR:'call',KeyP:'photo'}[k];
+  if(name&&find(name))doMove(find(name));
+  else if(k==='KeyL')pickList();else if(k==='KeyF')fullscreen();
+  else if(k==='Escape')$('tvPick').hidden=true;
+});
+addEventListener('resize',function(){if(tvOn())$('tvMain').querySelectorAll('.name').forEach(function(e){fit(e,e.closest('.pair')?13:20)})});
+setInterval(tvClock,1000);
+setInterval(function(){if(tvOn()&&stage.phase==='idle'&&(stage.scene==='home'||stage.scene==='win'))load().then(function(){if(stage.phase!=='idle')return;if(stage.scene==='home')home();if(stage.scene==='win')winners()}).catch(function(){})},5000);
+// ---- มือถือ: เอฟเฟกต์ตามบทบาทของเจ้าของเครื่อง ----
+var LOOKS=[['snow','#3f74c9','#12265c'],['heart','#c23a6b','#571236'],['star','#6a4bc4','#251450'],['gift','#c2413a','#5a1418'],['balloon','#168a83','#073f47'],['confetti','#3f8f4e','#12401f']];
+function myLook(){var h=0;for(var i=0;i<myName.length;i++)h=(h*31+myName.charCodeAt(i))>>>0;return LOOKS[h%LOOKS.length]}
+var liveTimer;
+function phone(old){
+  var s=stage,p=s.phase,L=$('live'),box=$('lvBox'),mark=box.querySelector('u'),fresh=!old||old.phase!==p||old.rid!==s.rid,look=myLook();
+  var seen='';try{seen=localStorage.getItem('seen')}catch(e){}
+  if(tvOn()||!$('panel').hidden||p==='idle'||s.age>1800000||(p==='all'&&seen===String(s.v))){clearTimeout(liveTimer);if(!L.hidden)duck(.25);L.hidden=true;hostFx(document.body);dry();return}
+  if(!fresh&&L.hidden&&s.again===(old&&old.again))return;
+  var me=p==='prize'?s.winner:'',giver=myName&&myName===s.giver,receiver=myName&&myName===s.receiver,winner=myName&&myName===me;
+  if(!fresh&&p!=='ask'&&!((giver||winner)&&s.again!==old.again))return;
+  clearTimeout(liveTimer);dry();L.hidden=false;hostFx(L);L.className='';box.className='box';mark.textContent='';stayAwake();duck(.03);
+  $('lvGo').hidden=true;$('lvReact').hidden=p==='ask'||p==='drum'||p==='spin';$('lvWho').hidden=!!myName;
+  var colour=function(a,b){L.style.setProperty('--a',a);L.style.setProperty('--b',b)},text=function(a,b,c){$('lvTop').textContent=a;$('lvBig').textContent=b;$('lvSub').textContent=c||''};
+  colour(look[1],look[2]);
+  if(p==='ask'){
+    mark.textContent='?';
+    if(receiver){colour('#e8a21c','#8a3d05');L.className='hot';text('ถึงคิวคุณแล้ว',s.receiver,'ออกมารอรับของขวัญที่หน้าห้องได้เลย'+(s.hint?'\nคำใบ้คนให้: '+s.hint:''));if(fresh){rain('gift',40,5000);buzz([200,100,200,100,400]);chime()}}
+    else{
+      text('ของขวัญชิ้นต่อไปเป็นของ',s.receiver,(s.hint?'คำใบ้คนให้: '+s.hint:'ใครกันนะ เป็นคนให้')+(real&&real===s.receiver?'\n\nเตรียมของขวัญไว้ใกล้ตัวนะ':''));
+      if(fresh&&real&&real===s.receiver)buzz(120);
+    }
+  }else if(p==='drum'||p==='spin'){
+    mark.textContent='?';L.className='beat';box.classList.add('quake');
+    text(p==='drum'?'คนให้ของขวัญ '+s.receiver+' คือ':'ใครจะได้ '+s.prize,'ลุ้น…',p==='drum'?'ดูที่จอหน้าห้อง':'อาจเป็นคุณก็ได้');buzz([80,120,80,720,80,120,80,720,80,120,80,720,80,120,80]);
+  }else if(p==='call'){
+    if(giver){
+      colour('#f0425e','#7a0d25');L.className='alarm hot';text('ถึงตาคุณแล้ว',s.giver,'ถือของขวัญออกมามอบให้ '+s.receiver+' ที่หน้าห้อง');
+      $('lvGo').hidden=false;$('lvGo').disabled=false;$('lvGo').textContent='กำลังไป';$('lvReact').hidden=true;
+      rain('star',70,6000);buzz([500,150,500,150,900]);[0,.7,1.4].forEach(function(t){beep(880,t,.3);beep(1175,t+.25,.35)});
+    }else if(receiver){colour('#d9487f','#5c1035');L.className='hot';text('คนที่ให้ของขวัญคุณคือ',s.giver,'กำลังเอาของขวัญมาให้ที่หน้าห้อง');rain('heart',70,6000);buzz([100,60,100,60,300]);chime()}
+    else{text('เฉลยแล้ว',s.giver,'เป็นคนให้ของขวัญ '+s.receiver+'\nกดส่งกำลังใจขึ้นจอหน้าห้อง');pop(50,innerWidth/2,innerHeight*.5);rain(look[0],36,4000)}
+  }else if(p==='done'){
+    box.classList.add('lift');
+    if(giver||receiver){colour('#e8a21c','#8a3d05');L.className='hot';text('ส่งมอบความสุขแล้ว',giver?'ขอบคุณที่ให้':'ยินดีด้วย',giver?s.receiver+' ได้รับของขวัญจากคุณแล้ว':'ได้ของขวัญจาก '+s.giver);rain('firework',10,5000);buzz(200)}
+    else{text(s.giver+' ให้ '+s.receiver,'ปรบมือ','กดส่งกำลังใจขึ้นจอหน้าห้อง');rain(look[0],24,3000)}
+  }else if(p==='prize'){
+    if(winner){colour('#e8a21c','#7a3a00');L.className='alarm hot';text('คุณคือผู้โชคดี',s.prize,'ออกมารับรางวัลที่หน้าห้องได้เลย');box.classList.add('lift');rain('firework',16,7000);rain('star',50,6000);buzz([300,100,300,100,900]);crash()}
+    else{text('ผู้โชคดีคือ',s.winner,'ได้รับ '+s.prize);rain(look[0],24,3000)}
+  }else if(p==='end'){L.className='hot';text('ครบทุกคู่แล้ว','สวัสดีปีใหม่','ขอให้เป็นปีที่ดีของ ม.5/6');rain('firework',14,9000);rain(look[0],50,9000)}
+  else if(p==='all'){
+    L.className='beat';box.classList.add('quake');mark.textContent='?';$('lvReact').hidden=true;text('เปิดเฉลยแล้ว','ลุ้น…','ใครเป็นคนให้ของขวัญคุณ');buzz([80,120,80,600,80,120,80]);
+    load().catch(function(){}).then(function(){liveTimer=setTimeout(function(){
+      if(stage!==s)return;
+      try{localStorage.setItem('seen',s.v)}catch(e){}
+      var list=last?last.answers:[],from=list.find(function(a){return a.receiver===myName}),to=list.find(function(a){return a.giver===myName});
+      box.className='box lift';mark.textContent='';L.className='hot';$('lvReact').hidden=false;
+      if(from)text(myName+' คนที่ให้ของขวัญคุณคือ',from.giver,to?'และคุณเป็นคนให้ '+to.receiver:'');
+      else text('เปิดเฉลยแล้ว','ใครให้ใคร','ปิดหน้านี้แล้วดูรายชื่อทั้งหมดด้านล่าง');
+      pop(90,innerWidth/2,innerHeight*.45);rain(look[0],110,12000);buzz([100,60,300]);crash();
+    },2400)});
+  }
+  if($('lvName').options.length<2)names();
+}
+function names(){var n=$('lvName');n.replaceChildren(new Option('เลือกชื่อ',''));if(last)last.people.forEach(function(p){n.add(new Option(p.name,p.name))})}
+$('lvName').onchange=function(){if(this.value){iAm(this.value);try{localStorage.removeItem('seen')}catch(e){}phone(null)}};
+$('lvX').onclick=function(){clearTimeout(liveTimer);$('live').hidden=true;hostFx(document.body);dry();duck(.25);if(stage.phase==='all')try{localStorage.setItem('seen',stage.v)}catch(e){}};
+var sent=[0,0,0,0,0];
+document.querySelectorAll('#lvReact button').forEach(function(b,i){b.onclick=function(){var r=b.getBoundingClientRect();sent[i]++;bit('emoji',r.left+33,r.top,{c:REACT[i],life:2.2,vy:-260})}});
+$('lvGo').onclick=function(){sent[4]=1;this.disabled=true;this.textContent='แจ้งจอหน้าห้องแล้ว';pop(40,innerWidth/2,innerHeight*.7)};
+setInterval(function(){if(!sent.some(Boolean))return;var c=sent;sent=[0,0,0,0,0];call('cheer',{c:c}).catch(function(){})},1100);
 $('bReveal').onclick=function(){if(confirm('ทุกคนจะเห็นว่าใครให้ใคร เปิดเฉลยไหม'))admin('reveal',{on:true})};
 $('bHide').onclick=function(){admin('reveal',{on:false})};
 $('go').onclick=function(){me()};
 $('bJoin').onclick=function(){run(async function(){
   var r=await call('join',{name:$('jname').value,pin:$('jpin').value});
-  $('jname').value='';$('jpin').value='';alert(r.message);await load();
+  iAm($('jname').value.trim().replace(/\s+/g,' '));$('jname').value='';$('jpin').value='';alert(r.message);await load();
 })};
 $('save').onclick=function(){me({wish:$('wish').value})};
 $('s1').onclick=function(){if($('t1').value.trim())me({to:'buddy',text:$('t1').value})};
@@ -657,7 +1212,7 @@ if(window.IntersectionObserver){
   var seen=new IntersectionObserver(function(list){list.forEach(function(x){if(x.isIntersecting){x.target.classList.remove('wait');seen.unobserve(x.target)}})});
   document.querySelectorAll('section').forEach(function(x){x.classList.add('wait');seen.observe(x)});
 }
-run(load);
+run(load).then(listen);
 </script></body></html>`;
 
 export default {
