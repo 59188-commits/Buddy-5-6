@@ -3,6 +3,8 @@
 import song from './song.mp3';
 import santaPic from './santa.webp';
 import teachers from './teachers.webp';
+import teacher1 from './teacher1.webp';
+import teacher2 from './teacher2.webp';
 
 const json = (d, s = 200) => Response.json(d, { status: s });
 const fail = (m, s = 400) => json({ error: m }, s);
@@ -541,9 +543,25 @@ body.tvon::after,body.tvon .star{display:none}
 .sleigh img{height:64px;margin-left:4px}
 .sleigh span{animation:float .7s ease-in-out infinite}
 @keyframes fly{from{transform:translate(100vw,30px)}30%{transform:translate(45vw,-6px)}60%,to{transform:translate(-320px,24px)}}
-.peek{position:absolute;left:1vw;bottom:0;height:17vh;z-index:4;cursor:pointer;animation:peek 7s ease-in-out infinite}
-@keyframes peek{0%,100%{translate:0 75%}20%,80%{translate:0 4%;rotate:-3deg}50%{rotate:3deg}}
-@media(prefers-reduced-motion:reduce){.sleigh{display:none}.santa,.santa *,.santa::after,.peek{animation:none!important}}
+/* ครูซานต้าตัดพื้นหลัง: เลื่อนเข้าออกเอง และใช้นิ้วลากย้ายได้ */
+.bud{position:fixed;bottom:0;height:130px;z-index:8;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;filter:drop-shadow(0 0 6px #ffcb52);animation:slideL 6s ease-in-out infinite}
+.bud.l{left:0}.bud.r{right:0;animation-name:slideR}
+#tv .bud{position:absolute;height:24vh;bottom:var(--bar,0px);z-index:4;transition:bottom .35s}
+@keyframes slideL{0%,100%{transform:translateX(-45%) rotate(-4deg)}50%{transform:translateX(0) rotate(3deg)}}
+@keyframes slideR{0%,100%{transform:translateX(45%) rotate(4deg)}50%{transform:translateX(0) rotate(-3deg)}}
+body.tvon>.bud,body.tvon .sleigh{display:none}
+main{padding-bottom:160px}
+/* จอ TV: เนื้อหาหลบแถบปุ่ม */
+#tv #tvMain{bottom:max(12.5vh,calc(var(--bar,0px) + 1vh));justify-content:safe center;overflow:hidden auto}
+#tv #tvMeter{bottom:calc(var(--bar,0px) + 2vh)}
+@media(max-height:600px){
+#tvBar{padding:6px;gap:5px}
+#tvBar .bar{flex-wrap:nowrap;overflow-x:auto;justify-content:safe center}
+#tvBar .bar button{flex:none;font-size:13px;padding:5px 10px}
+#tv #tvMain{top:12vh;gap:1vh}
+#tv #tvMain .box{zoom:.55;margin:40px auto 4px}
+}
+@media(prefers-reduced-motion:reduce){.sleigh{display:none}.santa,.santa *,.santa::after,.bud{animation:none!important}}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
@@ -632,7 +650,7 @@ body.tvon::after,body.tvon .star{display:none}
 </div>
 <div id="tv" hidden>
 <div class="beam"></div><div class="beam"></div><div class="cur l"></div><div class="cur r"></div><div class="valance"></div>
-<div id="tvMain"></div><img class="peek" src="/teachers.webp" alt="ครูซานต้า">
+<div id="tvMain"></div><img class="bud l" src="/teacher1.webp" alt="ครูซานต้า" draggable="false"><img class="bud r" src="/teacher2.webp" alt="ครูซานต้า" draggable="false">
 <div id="tvMeter" hidden><i></i><span></span></div>
 <div id="tvShot" hidden></div>
 <div id="tvPick" hidden></div>
@@ -640,6 +658,7 @@ body.tvon::after,body.tvon .star{display:none}
 </div>
 <button id="music">เปิดเพลง</button>
 <div class="sleigh" aria-hidden="true"><span>🦌</span><span>🦌</span><span>🛷</span><img src="/teachers.webp" alt=""></div>
+<img class="bud l" src="/teacher1.webp" alt="ครูซานต้า" draggable="false"><img class="bud r" src="/teacher2.webp" alt="ครูซานต้า" draggable="false">
 <div id="toast" role="status"></div><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
@@ -1079,7 +1098,18 @@ function quiet(now){
 }
 ['pointermove','pointerdown'].forEach(function(e){$('tv').addEventListener(e,function(x){if(e==='pointerdown'||x.movementX||x.movementY)quiet()})});
 // แตะครูซานต้าแล้วมีเสียงกระดิ่งกับพลุ
-document.addEventListener('click',function(e){if(e.target.closest('.santa,.peek')){chime();pop(60,e.clientX,e.clientY)}});
+document.addEventListener('click',function(e){if(e.target.closest('.santa,.bud')){chime();pop(60,e.clientX,e.clientY)}});
+// ลากครูซานต้าไปวางตรงไหนก็ได้
+document.querySelectorAll('.bud').forEach(function(b){
+  var x=0,y=0,from=null;
+  b.addEventListener('pointerdown',function(e){e.preventDefault();from=[e.clientX-x,e.clientY-y];b.setPointerCapture(e.pointerId)});
+  b.addEventListener('pointermove',function(e){if(!from)return;x=e.clientX-from[0];y=e.clientY-from[1];b.style.translate=x+'px '+y+'px'});
+  b.onpointerup=b.onpointercancel=function(){from=null};
+});
+// บอกความสูงแถบปุ่มให้จอ TV ขยับเนื้อหาหนี
+function barRoom(){$('tv').style.setProperty('--bar',($('tv').classList.contains('quiet')?0:$('tvBar').offsetHeight)+'px')}
+new ResizeObserver(barRoom).observe($('tvBar'));
+new MutationObserver(barRoom).observe($('tv'),{attributes:true,attributeFilter:['class']});
 sceneButtons($('tvNav'));sceneButtons($('rcNav'));
 [['เลือกคน (L)',pickList],['เสียงประกาศ: เปิด',function(){voiceOn=!voiceOn;if(!voiceOn&&window.speechSynthesis)speechSynthesis.cancel();this.textContent='เสียงประกาศ: '+(voiceOn?'เปิด':'ปิด')}],['เปิด/ปิดเพลง',function(){$('music').click()}],['เต็มจอ (F)',fullscreen],['ออก',function(){leaveTv()}]].forEach(function(x){var b=el('button',x[0]);b.onclick=x[1];$('tvNav').append(b)});
 function fullscreen(){var d=document;if(d.fullscreenElement)return d.exitFullscreen();var f=d.documentElement.requestFullscreen;if(f)f.call(d.documentElement).catch(function(){})}
@@ -1241,7 +1271,7 @@ export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
     if (path === '/song.mp3') return new Response(song, { headers: { 'content-type': 'audio/mpeg', 'cache-control': 'public, max-age=86400' } });
-    const pic = { '/santa.webp': santaPic, '/teachers.webp': teachers }[path];
+    const pic = { '/santa.webp': santaPic, '/teachers.webp': teachers, '/teacher1.webp': teacher1, '/teacher2.webp': teacher2 }[path];
     if (pic) return new Response(pic, { headers: { 'content-type': 'image/webp', 'cache-control': 'public, max-age=3600' } });
     if (!path.startsWith('/api/')) return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     try {
