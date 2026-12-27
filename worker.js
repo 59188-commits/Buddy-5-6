@@ -1,6 +1,8 @@
 // Buddy ปีใหม่ ม.5/6 : Cloudflare Worker + D1 (binding: DB, secret: ADMIN_KEY)
 
 import song from './song.mp3';
+import santaPic from './santa.webp';
+import teachers from './teachers.webp';
 
 const json = (d, s = 200) => Response.json(d, { status: s });
 const fail = (m, s = 400) => json({ error: m }, s);
@@ -527,11 +529,27 @@ body.tvon::after,body.tvon .star{display:none}
 #lvWho{width:100%;max-width:340px}
 #lvWho small{color:#fff}
 @media(prefers-reduced-motion:reduce){#tv *,#live,#live *{animation:none!important}}
+/* ---- ครูซานต้า ---- */
+.santa{display:block;position:relative;margin:0 0 20px;border:4px solid var(--gold);border-radius:22px;overflow:hidden;cursor:pointer;animation:float 4s ease-in-out infinite,halo 2s ease-in-out infinite alternate}
+.santa img{display:block;width:100%;animation:drift 9s ease-in-out infinite alternate}
+.santa::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg,#0000 40%,#fff5 50%,#0000 60%) 0 0/300% 100%;animation:shine 4s linear infinite}
+.home .santa{width:min(34vw,62vh);margin:0}
+.home:has(.santa){grid-template-columns:auto auto auto;gap:3vw}
+@keyframes float{50%{translate:0 -8px}}
+@keyframes drift{to{transform:scale(1.07)}}
+.sleigh{position:fixed;top:5%;left:0;z-index:8;pointer-events:none;display:flex;align-items:flex-end;white-space:nowrap;font-size:34px;animation:fly 16s linear infinite}
+.sleigh img{height:64px;margin-left:4px}
+.sleigh span{animation:float .7s ease-in-out infinite}
+@keyframes fly{from{transform:translate(100vw,30px)}30%{transform:translate(45vw,-6px)}60%,to{transform:translate(-320px,24px)}}
+.peek{position:absolute;left:1vw;bottom:0;height:17vh;z-index:4;cursor:pointer;animation:peek 7s ease-in-out infinite}
+@keyframes peek{0%,100%{translate:0 75%}20%,80%{translate:0 4%;rotate:-3deg}50%{rotate:3deg}}
+@media(prefers-reduced-motion:reduce){.sleigh{display:none}.santa,.santa *,.santa::after,.peek{animation:none!important}}
 </style></head><body><main>
 <div class="tabs"><button id="tStudent" class="on">หน้าเพื่อน</button><button id="tAdmin">ผู้ดูแล</button></div>
 <div class="box" aria-hidden="true"><i></i><i></i></div>
 <h1>จับบัดดี้ปีใหม่ ม.5/6</h1>
 <p id="info"></p>
+<div class="santa"><img src="/santa.webp" alt="ครูซานต้าบนรถเลื่อนกวางเรนเดียร์"></div>
 <div id="count2"></div>
 <div id="student">
 <p id="step"></p>
@@ -614,13 +632,14 @@ body.tvon::after,body.tvon .star{display:none}
 </div>
 <div id="tv" hidden>
 <div class="beam"></div><div class="beam"></div><div class="cur l"></div><div class="cur r"></div><div class="valance"></div>
-<div id="tvMain"></div>
+<div id="tvMain"></div><img class="peek" src="/teachers.webp" alt="ครูซานต้า">
 <div id="tvMeter" hidden><i></i><span></span></div>
 <div id="tvShot" hidden></div>
 <div id="tvPick" hidden></div>
 <div id="tvBar"><div class="bar" id="tvDo"></div><div class="bar" id="tvNav"></div></div>
 </div>
 <button id="music">เปิดเพลง</button>
+<div class="sleigh" aria-hidden="true"><span>🦌</span><span>🦌</span><span>🛷</span><img src="/teachers.webp" alt=""></div>
 <div id="toast" role="status"></div><script>
 var $=function(i){return document.getElementById(i)};
 async function call(path,data){
@@ -1008,6 +1027,7 @@ function home(){
   if(!last)return;
   var first=!homeSeen,h=div('home'),q=div('qr'),r=div(''),code=qr(location.origin+'/'),wall=div('wall'),now={};
   if(first){
+    var pic=div('santa'),im=el('img','');im.src='/santa.webp';im.alt='ครูซานต้า';pic.append(im);h.append(pic);
     if(code){q.append(code);h.append(q)}
     r.append(div('t2','สแกนหรือเข้า '+location.host),div('big',''),div('clock'));h.append(r);
     put([div('t1','จับบัดดี้ปีใหม่ ม.5/6'),h,wall]);
@@ -1058,6 +1078,8 @@ function quiet(now){
   if(now)return hide();$('tv').classList.remove('quiet');quietTimer=setTimeout(hide,4500);
 }
 ['pointermove','pointerdown'].forEach(function(e){$('tv').addEventListener(e,function(x){if(e==='pointerdown'||x.movementX||x.movementY)quiet()})});
+// แตะครูซานต้าแล้วมีเสียงกระดิ่งกับพลุ
+document.addEventListener('click',function(e){if(e.target.closest('.santa,.peek')){chime();pop(60,e.clientX,e.clientY)}});
 sceneButtons($('tvNav'));sceneButtons($('rcNav'));
 [['เลือกคน (L)',pickList],['เสียงประกาศ: เปิด',function(){voiceOn=!voiceOn;if(!voiceOn&&window.speechSynthesis)speechSynthesis.cancel();this.textContent='เสียงประกาศ: '+(voiceOn?'เปิด':'ปิด')}],['เปิด/ปิดเพลง',function(){$('music').click()}],['เต็มจอ (F)',fullscreen],['ออก',function(){leaveTv()}]].forEach(function(x){var b=el('button',x[0]);b.onclick=x[1];$('tvNav').append(b)});
 function fullscreen(){var d=document;if(d.fullscreenElement)return d.exitFullscreen();var f=d.documentElement.requestFullscreen;if(f)f.call(d.documentElement).catch(function(){})}
@@ -1219,6 +1241,8 @@ export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
     if (path === '/song.mp3') return new Response(song, { headers: { 'content-type': 'audio/mpeg', 'cache-control': 'public, max-age=86400' } });
+    const pic = { '/santa.webp': santaPic, '/teachers.webp': teachers }[path];
+    if (pic) return new Response(pic, { headers: { 'content-type': 'image/webp', 'cache-control': 'public, max-age=3600' } });
     if (!path.startsWith('/api/')) return new Response(HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     try {
       return await api(req, env, path);
