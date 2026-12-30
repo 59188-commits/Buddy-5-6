@@ -649,7 +649,7 @@ main{padding-bottom:160px}
 <div id="lvReact"><button aria-label="ปรบมือ">👏</button><button aria-label="ส่งหัวใจ">❤️</button><button aria-label="ฉลอง">🎉</button><button aria-label="หัวเราะ">😂</button></div>
 <label id="lvWho"><small>เลือกชื่อของคุณ แล้วจอนี้จะเรียกตอนถึงคิว</small><select id="lvName"></select></label>
 </div>
-<div id="tv" hidden>
+<div id="tv" hidden><canvas id="tvGifts" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none"></canvas>
 <div class="beam"></div><div class="beam"></div><div class="cur l"></div><div class="cur r"></div><div class="valance"></div>
 <div id="tvMain"></div><img class="bud l" src="/teacher1.webp" alt="ครูซานต้า" draggable="false"><img class="bud r" src="/teacher2.webp" alt="ครูซานต้า" draggable="false">
 <div id="tvMeter" hidden><i></i><span></span></div>
@@ -1313,8 +1313,32 @@ if(bits.length>130&&bits[130].y>H)bits.splice(130,1);
 bits.forEach(function(b,n){if(!still){b.x+=b.vx;b.y+=b.vy;b.a+=.08;if(n>=130){b.vy+=.12;b.vx*=.98}else if(b.y>H){b.y=-10;b.x=r(0,W)}}
 g.save();g.translate(b.x,b.y);g.rotate(b.a);g.scale(1,Math.cos(b.a*2));g.fillStyle=b.c;g.fillRect(-b.s/2,-b.s,b.s,b.s*1.8);g.restore()})}
 cv.onclick=function(){if(bits.length<500)for(var k=0;k<110;k++)bit(405,300,r(-9,9),r(-11,1));if(still)draw(0)};
-function loop(t){if(cv.offsetParent&&!document.hidden)draw(t);requestAnimationFrame(loop)}
-if(still)draw(0);else requestAnimationFrame(loop);
+// จอ TV: กล่องหล่นเด้งทีละกล่อง พลุ ไฟส่องกวาด ดาวตก (เล่นใหม่ทุกครั้งที่เปิดจอ)
+var tc=document.getElementById('tvGifts'),tg=tc.getContext('2d'),t0=0,fw=[],conf=[],nextFw=0;
+function bounce(p){var n=7.5625,d=2.75;if(p<1/d)return n*p*p;if(p<2/d){p-=1.5/d;return n*p*p+.75}if(p<2.5/d){p-=2.25/d;return n*p*p+.9375}p-=2.625/d;return n*p*p+.984375}
+function tvDraw(now){
+if(!tc.offsetParent){t0=0;return}
+if(!t0){t0=now;fw=[];conf=[];nextFw=now+1400}
+var w=tc.clientWidth,h=tc.clientHeight,t=still?9000:now-t0,keep=g,k;
+if(tc.width!==w||tc.height!==h){tc.width=w;tc.height=h}
+g=tg;g.clearRect(0,0,w,h);
+[0,1,2,3].forEach(function(n){var x=w*(n+.5)/4,a=Math.PI/2+Math.sin(t/1300+n*1.7)*.5;poly([x,-20,x+Math.cos(a-.09)*h*1.3,Math.sin(a-.09)*h*1.3,x+Math.cos(a+.09)*h*1.3,Math.sin(a+.09)*h*1.3],['rgba(255,214,120,.12)','rgba(120,200,255,.11)','rgba(255,130,190,.11)','rgba(160,255,170,.1)'][n])});
+for(k=0;k<60;k++)glow((k*131)%w,8+(k*47)%(h*.22),2+k%3,COL[k%6],.4+.5*Math.sin(t/300+k));
+var sp=(t%5200)/900;if(sp<1&&!still){var sx=w*sp,sy=h*.08+h*.22*sp;for(k=0;k<18;k++)glow(sx-k*9,sy-k*2.6,3-k*.15,'#fff6d5',1-k/18)}
+var s=Math.min(w/900,h*.3/240),bar=document.getElementById("tvBar"),base=h-(bar&&getComputedStyle(bar).visibility!=="hidden"?bar.offsetHeight:0)-6;
+g.save();g.translate(w/2,base);g.scale(s,s);g.translate(-405,-505);
+tree(120,470,70);tree(690,470,70);tree(60,505,52);tree(750,505,52);
+g.strokeStyle='#ffe3a1';g.shadowColor='#ffcb52';g.shadowBlur=24;for(k=0;k<3;k++){var p=((t/1800)+k/3)%1;g.globalAlpha=1-p;g.lineWidth=4;g.beginPath();g.ellipse(405,455,240+p*170,52+p*30,0,0,7);g.stroke()}g.globalAlpha=1;g.shadowBlur=0;
+B.forEach(function(b,n){var p=Math.max(0,Math.min(1,(t-200-n*190)/900));if(!p)return;var idle=t>3600?Math.max(0,Math.sin(t/260-n*2.1)-.93)*260:0;g.save();g.translate(0,-(1-bounce(p))*650-idle);box(b);g.restore()});
+[90,720].forEach(function(x){for(var k=0;k<40;k++){var p=(t/650+k/40)%1;glow(x+Math.sin(k*7.3)*p*45,505-Math.sin(p*2.5)*240,3*(1-p)+.6,k%3?'#fff3c4':'#ffcb52',1-p)}});
+g.restore();
+if(!still&&now>nextFw){nextFw=now+r(550,1300);var fx=r(.08,.92)*w,fy=r(.12,.45)*h,c=COL[Math.floor(r(0,5))];for(k=0;k<54;k++){var a=k/54*6.283,v=k%2?r(2,3):r(4,5.5);fw.push({x:fx,y:fy,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:1,c:c})}}
+fw=fw.filter(function(f){f.x+=f.vx;f.y+=f.vy;f.vy+=.05;f.vx*=.97;f.vy*=.97;f.l-=.015;if(f.l>0)glow(f.x,f.y,2.4*f.l+.5,f.c,f.l);return f.l>0});
+if(!still&&conf.length<110)conf.push({x:r(0,w),y:-10,v:r(1,2.6),a:r(0,6),c:COL[Math.floor(r(0,6))],s:r(5,11)});
+conf=conf.filter(function(c){c.y+=c.v;c.x+=Math.sin(c.a)*.9;c.a+=.07;g.save();g.translate(c.x,c.y);g.rotate(c.a);g.scale(1,Math.cos(c.a*1.7));g.fillStyle=c.c;g.fillRect(-c.s/2,-c.s,c.s,c.s*1.7);g.restore();return c.y<h+20});
+g=keep}
+function loop(t){if(!still&&cv.offsetParent&&!document.hidden)draw(t);if(!document.hidden)tvDraw(t);requestAnimationFrame(loop)}
+if(still)draw(0);requestAnimationFrame(loop);
 })();
 </script></body></html>`;
 
